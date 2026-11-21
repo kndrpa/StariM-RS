@@ -1,0 +1,22 @@
+[package]
+name = "stari-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "stari_backend"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+stari-core = { path = "../core" }
+stari-protocol = { path = "../protocol" }
+prost.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

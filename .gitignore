@@ -1,0 +1,16 @@
+.gradle/
+.kotlin/
+.idea/
+local.properties
+**/build/
+target/
+.tools/
+/.local/
+/releases/*
+!/releases/README.md
+*.iml
+*.jks
+*.keystore
+__pycache__/
+*.pyc
+StariM-RS.code-workspace

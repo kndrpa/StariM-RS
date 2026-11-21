@@ -1,0 +1,163 @@
+syntax = "proto3";
+package stari.v1;
+option java_package = "io.stari.monitor.next.protocol";
+option java_outer_classname = "Monitor";
+
+// Each message is prefixed with an unsigned 32-bit BIG ENDIAN size. Max 256 KiB.
+// Android: Binder-authenticated anonymous FD; desktop tests: stdio.
+message Request {
+  uint64 id = 1;
+  // Required for reset/import. Presence distinguishes revision 0 from old clients.
+  optional uint64 expected_revision = 2;
+  oneof body {
+    Hello hello = 10;
+    Subscription subscribe = 11;
+    ConfigChange set_config = 12;
+    bool get_state = 13;
+    bool reset_config = 14;
+    bool export_config = 15;
+    string import_config = 16;
+    HostReport host_report = 17;
+    LayoutPreview layout_preview = 18;
+  }
+}
+message Hello { uint32 protocol_version = 1; string client_version = 2; string client_name = 3; }
+message Subscription {
+  repeated Demand demands = 1;
+  bool active = 2;
+  uint32 lease_ms = 3;
+}
+message Demand { string metric_id = 1; uint32 interval_ms = 2; }
+message ConfigChange { uint64 expected_revision = 1; Configuration config = 2; }
+// A transient, orientation-specific layout. An absent profile clears the preview.
+message LayoutPreview { uint64 revision = 1; bool landscape = 2; DisplayProfile profile = 3; }
+message Response {
+  uint64 id = 1;
+  oneof body {
+    State state = 10;
+    Telemetry telemetry = 11;
+    Failure error = 12;
+    string exported_config = 13;
+    HostReport host_report = 14;
+    LayoutPreview layout_preview = 15;
+  }
+}
+message State {
+  uint32 protocol_version = 1;
+  string backend_version = 2;
+  string session_id = 3;
+  uint64 revision = 4;
+  Configuration config = 5;
+  repeated Sample samples = 6;
+  repeated Capability capabilities = 7;
+  uint32 active_clients = 8;
+  uint64 uptime_ms = 9;
+  string device = 10;
+  HostReport host_report = 11;
+  bool host_fps_requested = 12; // Any live leased demand; SystemUI owns the callback.
+}
+message Telemetry { string session_id = 1; uint64 sequence = 2; repeated Sample samples = 3; }
+enum Quality { UNAVAILABLE = 0; VALID = 1; WARMING_UP = 2; STALE = 3; ERROR = 4; }
+message Sample {
+  string metric_id = 1;
+  double value = 2;
+  string unit = 3;
+  Quality quality = 4;
+  string source = 5;
+  uint64 boottime_ms = 6;
+  string detail = 7;
+  repeated double values = 8;
+  double minimum = 9;
+  double maximum = 10;
+  string text = 11;
+  bool has_usage = 12; // CPU/GPU: valid usage value, including zero
+  bool has_frequency = 13; // CPU/GPU: valid min/max MHz
+}
+message Capability { string metric_id = 1; bool available = 2; string source = 3; string detail = 4; }
+message Failure { string code = 1; string message = 2; uint64 current_revision = 3; }
+message Configuration {
+  uint32 schema_version = 1;
+  bool enabled = 2;
+  string display_mode = 3; // "overlay" | "status_bar"
+  bool show_portrait = 4;
+  bool show_landscape = 5;
+  bool show_screen_off = 6;
+  bool auto_tint = 7;
+  uint32 text_color = 8;
+  bool bold = 9;
+  uint32 items_per_row = 10;
+  sint32 offset_x_dp = 11;
+  sint32 offset_y_dp = 12;
+  float row_spacing_dp = 13;
+  repeated Row rows = 14;
+  repeated Item items = 15;
+  string gpu_profile = 16; // "auto" | "mtk" | "qualcomm"
+  double power_multiplier = 17; // Battery power calibration.
+  bool clock_seconds = 18;
+  bool clock_24h = 19;
+  bool date_year = 20;
+  bool date_month = 21;
+  bool date_day = 22;
+  bool home_enabled = 23;
+  optional DisplayProfile portrait_profile = 24;
+  optional DisplayProfile landscape_profile = 25;
+  reserved 26;
+  bool cpu_bar_colored = 27;
+  bool gpu_bar_colored = 28;
+}
+message Row {
+  sint32 offset_x_dp = 1;
+  float item_spacing_dp = 2;
+  optional uint32 items_per_row = 3;
+}
+message DisplayProfile {
+  uint32 items_per_row = 1; // Fallback for rows without an explicit limit.
+  sint32 offset_x_dp = 2;
+  sint32 offset_y_dp = 3;
+  float row_spacing_dp = 4;
+  repeated Row rows = 5;
+  repeated ItemLayout items = 6;
+  bool legacy_spacing = 7; // Keep the old 8 dp separator and 1 dp vertical row padding.
+  uint32 safe_left_dp = 8;
+  uint32 safe_right_dp = 9;
+}
+message ItemLayout {
+  string id = 1;
+  bool enabled = 2;
+  uint32 order = 3;
+  sint32 offset_x_dp = 4;
+  sint32 offset_y_dp = 5;
+  bool show_bar = 6;
+  bool show_usage = 7;
+  bool show_frequency = 8;
+  bool show_frequency_unit = 9;
+  float bar_usage_gap_dp = 10;
+  float usage_frequency_gap_dp = 11;
+  uint32 offset_left_dp = 12;
+  uint32 offset_right_dp = 13;
+  uint32 offset_up_dp = 14;
+  uint32 offset_down_dp = 15;
+}
+message Item {
+  string id = 1;
+  string label = 2;
+  bool enabled = 3;
+  uint32 order = 4;
+  float label_sp = 5;
+  float value_sp = 6;
+  uint32 interval_ms = 7;
+  bool landscape_only = 8; // Legacy: migrate to the portrait profile's enabled flag.
+  uint32 decimals = 9; // 0–2 fixed; 3–5 smart; 6 FPS only (one decimal below 100)
+  string unit = 10;
+  bool show_bar = 11;
+  bool show_usage = 12;
+  bool show_frequency = 13;
+}
+message HostReport {
+  bool attached = 1;
+  string mode = 2;
+  string detail = 3;
+  string version = 4;
+  uint64 boottime_ms = 5;
+  Sample fps = 6;
+}

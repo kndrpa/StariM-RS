@@ -1,0 +1,134 @@
+package io.stari.monitor.next.ui
+
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+
+internal class MetricReorder(private val list: LazyListState, private val edge: Float) {
+    private class Drag(val id: String, val origin: List<String>, val firstIndex: Int, top: Float, val gripY: Float) {
+        var top by mutableFloatStateOf(top)
+    }
+
+    private var drag by mutableStateOf<Drag?>(null)
+    var order by mutableStateOf<List<String>?>(null)
+        private set
+    val draggedId get() = drag?.id
+    val saving get() = order != null && drag == null
+
+    fun translation(id: String): Float {
+        val active = drag?.takeIf { it.id == id } ?: return 0f
+        return itemOffset(id)?.let { active.top - it } ?: 0f
+    }
+
+    fun cancel() {
+        if (drag != null) {
+            drag = null
+            order = null
+        }
+    }
+
+    fun moveAccessible(
+        ids: List<String>, id: String, direction: Int, save: (List<String>, () -> Unit) -> Unit
+    ): Boolean {
+        if (order != null) return false
+        val from = ids.indexOf(id)
+        val to = from + direction
+        if (from < 0 || to !in ids.indices) return false
+        val next = ids.toMutableList().apply { add(to, removeAt(from)) }
+        order = next
+        save(next) { order = null }
+        return true
+    }
+
+    fun Modifier.dragHandle(
+        id: String, ids: () -> List<String>, gripTop: Float, haptic: HapticFeedback,
+        onStart: () -> Unit, save: (List<String>, () -> Unit) -> Unit
+    ) = pointerInput(this@MetricReorder, id, gripTop) {
+        detectDragGesturesAfterLongPress(
+            onDragStart = { position ->
+                val sequence = ids()
+                val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
+                val index = sequence.indexOf(id)
+                if (order == null && row != null && index >= 0) {
+                    drag = Drag(id, sequence, row.index - index, row.offset.toFloat(), gripTop + position.y)
+                    order = sequence
+                    onStart()
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            },
+            onDrag = { change, delta ->
+                drag?.takeIf { it.id == id }?.let {
+                    change.consume()
+                    it.top += delta.y
+                    updateOrder(it)
+                }
+            },
+            onDragEnd = {
+                val active = drag?.takeIf { it.id == id }
+                if (active != null) updateOrder(active)
+                val next = order
+                if (active != null && next != null) {
+                    if (next == active.origin) cancel() else {
+                        drag = null
+                        save(next) { order = null }
+                    }
+                }
+            },
+            onDragCancel = { if (drag?.id == id) cancel() }
+        )
+    }
+
+    suspend fun scrollWhileDragging() {
+        val active = drag ?: return
+        var last = withFrameNanos { it }
+        while (drag === active) {
+            val now = withFrameNanos { it }
+            val elapsed = ((now - last) / 1_000_000_000f).coerceAtMost(.05f)
+            last = now
+            updateOrder(active)
+            val sequence = order ?: break
+            val pointer = active.top + active.gripY
+            val layout = list.layoutInfo
+            val zone = edge.coerceAtMost((layout.viewportEndOffset - layout.viewportStartOffset) / 2f)
+            if (zone <= 0f) continue
+            val upper = layout.viewportStartOffset + zone
+            val lower = layout.viewportEndOffset - zone
+            val speed = when {
+                pointer < upper && sequence.first() != active.id -> (pointer - upper) / zone
+                pointer > lower && sequence.last() != active.id -> (pointer - lower) / zone
+                else -> 0f
+            }.coerceIn(-1f, 1f)
+            if (speed != 0f) list.scrollBy(speed * edge * 9 * elapsed)
+        }
+    }
+
+    private fun itemOffset(id: String) = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }?.offset
+
+    private fun updateOrder(active: Drag) {
+        val sequence = order ?: return
+        val from = sequence.indexOf(active.id)
+        val visible = list.layoutInfo.visibleItemsInfo
+        val row = visible.firstOrNull { it.key == active.id } ?: return
+        // Wait for the previous move to be placed before comparing its neighbors.
+        if (row.index != active.firstIndex + from) return
+        val direction = if (active.top < row.offset) -1 else 1
+        val probe = active.top + active.gripY
+        val target = visible.asSequence()
+            .filter { sequence.getOrNull(it.index - active.firstIndex) == it.key }
+            .filter { (it.index - row.index) * direction > 0 }
+            .filter { (probe - (it.offset + it.size / 2f)) * direction >= 0f }
+            .maxByOrNull { it.index * direction } ?: return
+        val to = target.index - active.firstIndex
+        list.requestScrollToItem(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
+        order = sequence.toMutableList().apply { add(to, removeAt(from)) }
+    }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service android:name=".diagnostics.IpcSmokeService" android:exported="false" android:process=":ipc_smoke" />
+        <activity android:name=".ui.InterfacePreviewActivity" android:exported="true" />
+        <activity android:name=".root.NativeSmokeActivity" android:exported="true" />
+        <activity android:name=".diagnostics.DiagnosticSmokeActivity" android:exported="true" />
+    </application>
+</manifest>

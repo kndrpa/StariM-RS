@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outline traced from the original StariMonitor splash artwork. -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M11,28 C11,18 17.7,13 24.7,13 C30,13 33,15.8 36,18.8 L51.4,34.7 C52.5,35.8 53.2,36.1 54,36.1 C54.8,36.1 55.5,35.8 56.6,34.7 L72,18.8 C75,15.8 78,13 83.3,13 C90.3,13 97,18 97,28 V76.5 C97,86 90.5,92 81.2,92 H26.8 C17.5,92 11,86 11,76.5 Z M23.3,36 V72.8 C23.3,78.2 26.8,81.9 33.2,81.9 H74.8 C81.2,81.9 84.7,78.2 84.7,72.8 V36 C84.7,29.8 80.3,27.8 76.7,30.7 C73.2,33.6 72.2,36.3 68.7,36.3 H39.3 C35.8,36.3 34.8,33.6 31.3,30.7 C27.7,27.8 23.3,29.8 23.3,36 Z" />
+    <path
+        android:pathData="M33,60.2 H42.9 L48.4,49.1 L55.2,68.8 L61.4,55.9 H75"
+        android:strokeColor="#000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.5" />
+</vector>

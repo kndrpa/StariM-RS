@@ -7,6 +7,7 @@ import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.os.Build;
+import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -51,6 +52,15 @@ final class HostController implements DaemonConnection.Listener, AutoCloseable {
     };
     private final BroadcastReceiver environment = new BroadcastReceiver() {
         @Override public void onReceive(Context ignored, Intent intent) {
+            if (Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) {
+                boolean nextCharging = isCharging(intent);
+                if (charging != nextCharging) {
+                    charging = nextCharging;
+                    updateStrip();
+                    reconcile();
+                }
+                return;
+            }
             if (Intent.ACTION_CONFIGURATION_CHANGED.equals(intent.getAction())) {
                 boolean nextLandscape = isLandscape();
                 if (landscape != nextLandscape) {
@@ -82,6 +92,7 @@ final class HostController implements DaemonConnection.Listener, AutoCloseable {
     private Monitor.Sample fps;
     private boolean connected;
     private boolean landscape;
+    private boolean charging;
     private boolean started;
     private boolean retryPending;
     private boolean changingSurface;
@@ -109,10 +120,19 @@ final class HostController implements DaemonConnection.Listener, AutoCloseable {
         filter.addAction(Intent.ACTION_CONFIGURATION_CHANGED);
         filter.addAction(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(environment, filter, Context.RECEIVER_NOT_EXPORTED);
-        else context.registerReceiver(environment, filter);
+        filter.addAction(Intent.ACTION_BATTERY_CHANGED);
+        Intent battery = Build.VERSION.SDK_INT >= 33
+                ? context.registerReceiver(environment, filter, Context.RECEIVER_NOT_EXPORTED)
+                : context.registerReceiver(environment, filter);
+        charging = isCharging(battery);
         report(false, "none", "等待后端配置");
         connection.start();
+    }
+
+    private static boolean isCharging(Intent battery) {
+        if (battery == null || battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) == 0) return false;
+        int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
+        return status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
     }
 
     void setStatusBarRoot(View root) {
@@ -216,12 +236,7 @@ final class HostController implements DaemonConnection.Listener, AutoCloseable {
         if (config == null || !config.getEnabled()) return false;
         if (landscape ? !config.getShowLandscape() : !config.getShowPortrait()) return false;
         if (!config.getShowScreenOff() && power != null && !power.isInteractive()) return false;
-        Monitor.DisplayProfile profile = currentProfile();
-        for (Monitor.Item item : config.getItemsList()) {
-            Monitor.ItemLayout layout = findLayout(profile, item.getId());
-            if (layout != null && layout.getEnabled() && hasRenderableContent(item, layout)) return true;
-        }
-        return false;
+        return !DisplayProfiles.displayRows(config, activeProfile()).isEmpty();
     }
 
     private String hiddenReason() {
@@ -234,28 +249,23 @@ final class HostController implements DaemonConnection.Listener, AutoCloseable {
 
     private Monitor.DisplayProfile currentProfile() { return DisplayProfiles.stored(config, landscape); }
 
+    private Monitor.DisplayProfile activeProfile() {
+        return DisplayProfiles.resolveCharging(config, currentProfile(), charging);
+    }
+
     private Monitor.DisplayProfile renderedProfile() {
-        return layoutPreview != null && layoutPreview.getLandscape() == landscape ? layoutPreview.getProfile() : currentProfile();
+        return layoutPreview != null && layoutPreview.getLandscape() == landscape
+                ? DisplayProfiles.resolveCharging(config, layoutPreview.getProfile(), charging) : activeProfile();
     }
 
     private void updateStrip() {
         if (strip != null && config != null) strip.configure(config, renderedProfile());
     }
 
-    private static Monitor.ItemLayout findLayout(Monitor.DisplayProfile profile, String id) {
-        for (Monitor.ItemLayout item : profile.getItemsList()) if (item.getId().equals(id)) return item;
-        return null;
-    }
-
-    private static boolean hasRenderableContent(Monitor.Item item, Monitor.ItemLayout layout) {
-        if (!item.getId().equals("cpu") && !item.getId().equals("gpu")) return true;
-        return DisplayProfiles.hasLabel(item) || layout.getShowBar() || layout.getShowUsage() || layout.getShowFrequency();
-    }
-
     private void updateDemand(boolean show) {
         Monitor.Subscription.Builder builder = Monitor.Subscription.newBuilder().setActive(show).setLeaseMs(30000);
         if (show) {
-            java.util.Set<String> ids = DisplayProfiles.sampledItems(currentProfile());
+            java.util.Set<String> ids = DisplayProfiles.sampledItems(activeProfile());
             for (Monitor.Item item : config.getItemsList()) {
                 if (ids.contains(item.getId())) {
                     builder.addDemands(Monitor.Demand.newBuilder().setMetricId(item.getId()).setIntervalMs(item.getIntervalMs()));

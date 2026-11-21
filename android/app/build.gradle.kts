@@ -91,8 +91,8 @@ android {
         applicationId = "io.stari.monitor.rs"
         minSdk = 29
         targetSdk = 37
-        versionCode = 33
-        versionName = "1.0.0"
+        versionCode = 35
+        versionName = "1.1.0"
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

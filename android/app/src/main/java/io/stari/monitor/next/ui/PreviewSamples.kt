@@ -18,7 +18,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
-internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.DisplayProfile?, dashboard: Boolean): Map<String, Monitor.Sample> {
+internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.DisplayProfile?, dashboard: Boolean,
+    charging: Boolean): Map<String, Monitor.Sample> {
     if (config == null || (profile == null && !dashboard)) return emptyMap()
     val demands = remember(config.itemsList, profile, dashboard) {
         val ids = profile?.let(DisplayProfiles::sampledItems).orEmpty()
@@ -28,8 +29,8 @@ internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.Dis
     if (demands.isEmpty()) return emptyMap()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val power = config.powerMultiplier
-    var samples by remember(demands, power) { mutableStateOf<Map<String, Monitor.Sample>>(emptyMap()) }
-    LaunchedEffect(demands, power, lifecycle) {
+    var samples by remember(demands, power, charging) { mutableStateOf<Map<String, Monitor.Sample>>(emptyMap()) }
+    LaunchedEffect(demands, power, charging, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val latest = mutableMapOf<String, Monitor.Sample>()
             while (isActive) {
@@ -37,7 +38,7 @@ internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.Dis
                 val dueAt = demands.minOf { (id, interval) ->
                     val previous = latest[id]
                     val sample = if (previous != null && now < previous.boottimeMs + interval) previous
-                    else previewSample(id, now, power).also { latest[id] = it }
+                    else previewSample(id, now, power, charging).also { latest[id] = it }
                     sample.boottimeMs + interval
                 }
                 samples = latest.toMap()
@@ -48,10 +49,11 @@ internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.Dis
     return samples
 }
 
-private fun previewSample(id: String, now: Long, power: Double): Monitor.Sample {
+private fun previewSample(id: String, now: Long, power: Double, charging: Boolean): Monitor.Sample {
     val t = now / 1000.0
     fun wave(low: Double, high: Double, rate: Double, phase: Double = 0.0): Double =
         low + (high - low) * (sin(t * rate + phase) + 1) / 2
+    fun batteryCurrent() = wave(.2, 1.5, .44) * if (charging) 1 else -1
 
     val sample = Monitor.Sample.newBuilder().setMetricId(id).setBoottimeMs(now)
         .setQuality(Monitor.Quality.VALID)
@@ -74,8 +76,8 @@ private fun previewSample(id: String, now: Long, power: Double): Monitor.Sample 
         "battery_temperature" -> sample.setValue(wave(32.0, 43.0, .15)).setUnit("°C")
         "cpu_temperature" -> sample.setValue(wave(38.0, 72.0, .27)).setUnit("°C")
         "battery_voltage" -> sample.setValue(wave(3.84, 4.19, .11)).setUnit("V")
-        "battery_current" -> sample.setValue(-wave(.2, 1.5, .44)).setUnit("A")
-        "battery_power" -> sample.setValue(-wave(.2, 1.5, .44) * wave(3.84, 4.19, .11) * power).setUnit("W")
+        "battery_current" -> sample.setValue(batteryCurrent()).setUnit("A")
+        "battery_power" -> sample.setValue(batteryCurrent() * wave(3.84, 4.19, .11) * power).setUnit("W")
         "fps" -> sample.setValue(wave(48.0, 120.0, .77, 1.0)).setUnit("fps")
         "network" -> sample.setValue(wave(0.0, 8_000_000.0, .41)).addValues(wave(0.0, 950_000.0, .93))
     }

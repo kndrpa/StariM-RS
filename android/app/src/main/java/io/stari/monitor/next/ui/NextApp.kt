@@ -1,10 +1,16 @@
 package io.stari.monitor.next.ui
 
+import android.app.Activity
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import android.view.SoundEffectConstants
 import android.content.res.Configuration
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -40,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -57,6 +64,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -84,8 +92,6 @@ import top.yukonga.miuix.kmp.basic.NavigationBarItem
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTopAppBar
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.ThemeController
@@ -93,20 +99,55 @@ import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 fun NextApp(model: MonitorViewModel) {
-    val controller = remember { ThemeController(ColorSchemeMode.System) }
-    MiuixTheme(controller = controller) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val preferences = remember(context) { context.getSharedPreferences("appearance", Context.MODE_PRIVATE) }
+    var theme by remember(preferences) {
+        val saved = preferences.getString("theme", null)
+        mutableStateOf(AppThemeMode.entries.firstOrNull { it.name == saved } ?: AppThemeMode.SYSTEM)
+    }
+    var clickSounds by remember(preferences) { mutableStateOf(preferences.getBoolean("click_sounds", false)) }
+    val onClickSoundsChange: (Boolean) -> Unit = { enabled ->
+        clickSounds = enabled
+        preferences.edit().putBoolean("click_sounds", enabled).apply()
+    }
+    val playClick = remember(view) {
+        { view.playSoundEffect(SoundEffectConstants.CLICK) }
+    }
+    val onThemeChange: (AppThemeMode) -> Unit = { selected ->
+        theme = selected
+        preferences.edit().putString("theme", selected.name).apply()
+    }
+    val dark = when (theme) {
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    }
+    val controller = remember(dark) { ThemeController(if (dark) ColorSchemeMode.Dark else ColorSchemeMode.Light) }
+    SideEffect {
+        view.isSoundEffectsEnabled = clickSounds
+        (context as? Activity)?.window?.let { window ->
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
+    }
+    StariTheme(controller, playClick) {
         val state by model.state.collectAsStateWithLifecycle()
         val connection by model.connection.collectAsStateWithLifecycle()
         val diagnosticBusy by model.diagnosticBusy.collectAsStateWithLifecycle()
         val preview by model.preview.collectAsStateWithLifecycle()
         val layoutPreview by model.layoutPreview.collectAsStateWithLifecycle()
+        var previewCharging by rememberSaveable { mutableStateOf(false) }
         val config = preview ?: state.snapshot?.config
         val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val stripConfig = preview?.takeIf { it.enabled && (if (landscape) it.showLandscape else it.showPortrait) }
         val stripProfile = stripConfig?.let {
             val profile = layoutPreview?.takeIf { update -> update.landscape == landscape }?.profile
                 ?: DisplayProfiles.stored(it, landscape)
-            profile.takeIf { layout -> DisplayProfiles.displayRows(it, layout).isNotEmpty() }
+            DisplayProfiles.resolveCharging(it, profile, previewCharging)
+                .takeIf { layout -> DisplayProfiles.displayRows(it, layout).isNotEmpty() }
         }
         val simulating = preview != null
         var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -114,9 +155,8 @@ fun NextApp(model: MonitorViewModel) {
         var restartSystemUi by rememberSaveable { mutableStateOf(false) }
         var reset by remember { mutableStateOf(false) }
         var imported by remember { mutableStateOf<String?>(null) }
-        val simulated = previewSamples(preview, stripProfile, tab == 0 && preview?.homeEnabled == true)
+        val simulated = previewSamples(preview, stripProfile, tab == 0 && preview?.homeEnabled == true, previewCharging)
         val now = SystemClock.elapsedRealtime()
-        val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val diagnosticPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
             val archive = model.pendingDiagnostic
@@ -197,7 +237,7 @@ fun NextApp(model: MonitorViewModel) {
                             Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                IconButton(onClick = backToSettings) {
+                                    IconButton(onClick = { playClick(); backToSettings() }) {
                                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回",
                                         tint = MiuixTheme.colorScheme.onBackground)
                                 }
@@ -217,7 +257,11 @@ fun NextApp(model: MonitorViewModel) {
                     if (!aboutSubpage) {
                         NavigationBar {
                             titles.forEachIndexed { index, title -> NavigationBarItem(
-                                selected = tab == index, onClick = { tab = index; if (index == 2) settingsPage = 0 },
+                                selected = tab == index, onClick = {
+                                    playClick()
+                                    tab = index
+                                    if (index == 2) settingsPage = 0
+                                },
                                 icon = icons[index], label = title
                             ) }
                         }
@@ -244,6 +288,9 @@ fun NextApp(model: MonitorViewModel) {
                     config == null -> SetupPage(connection, model::retry,
                         model::setPreview.takeIf { model.supportsPreview },
                         onRestartSystemUi = if (tab == 0) ({ restartSystemUi = true }) else null,
+                        settings = if (tab == 2) ({
+                            AppearanceSettings(theme, onThemeChange, clickSounds, onClickSoundsChange)
+                        }) else null,
                         onOpenAbout = if (tab == 2) ({ settingsPage = 2 }) else null)
                     tab == 0 -> {
                         val dashboardState = if (preview == null) state else state.copy(
@@ -251,7 +298,7 @@ fun NextApp(model: MonitorViewModel) {
                             samples = simulated, receivedAt = simulated.values.maxOfOrNull { it.boottimeMs } ?: 0)
                         Dashboard(
                             dashboardState, connection, now, previewShowing = preview?.let { stripProfile != null },
-                            onRestartSystemUi = { restartSystemUi = true }
+                            onRestartSystemUi = { restartSystemUi = true }, dark = dark
                         )
                     }
                     tab == 1 -> DisplayPage(config, connection.connected || preview != null, model)
@@ -271,7 +318,11 @@ fun NextApp(model: MonitorViewModel) {
                             onImport = { importPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
                             onReset = { reset = true }, onRestartSystemUi = model::restartSystemUi,
                             onOpenDiagnostics = { settingsPage = 1 }, onOpenAbout = { settingsPage = 2 },
-                            preview = preview != null, onPreviewChange = model::setPreview.takeIf { model.supportsPreview })
+                            preview = preview != null, onPreviewChange = model::setPreview.takeIf { model.supportsPreview },
+                            previewCharging = previewCharging, onPreviewChargingChange = { previewCharging = it },
+                            appearanceSettings = {
+                                AppearanceSettings(theme, onThemeChange, clickSounds, onClickSoundsChange)
+                            })
                     }
                 }
             }
@@ -309,16 +360,27 @@ internal fun Panel(title: String? = null, content: @Composable ColumnScope.() ->
 }
 
 @Composable
+private fun StariTheme(controller: ThemeController, playClick: () -> Unit, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalClickSound provides playClick) {
+        MiuixTheme(controller = controller, content = content)
+    }
+}
+
+@Composable
 internal fun Hint(text: String) { Text(text, fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurfaceContainerVariant) }
 
 @Composable
 private fun SetupPage(connection: ConnectionStatus, retry: () -> Unit, onPreviewChange: ((Boolean) -> Unit)?,
+    settings: (@Composable () -> Unit)?,
     onRestartSystemUi: (() -> Unit)?, onOpenAbout: (() -> Unit)?) {
+    val playClick = LocalClickSound.current
     LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        if (settings != null) item { settings() }
         item {
             Card(modifier = Modifier.fillMaxWidth()
                 .then(if (onRestartSystemUi == null) Modifier else Modifier.clickable(
-                    onClickLabel = "重启 SystemUI", role = Role.Button, onClick = onRestartSystemUi
+                    onClickLabel = "重启 SystemUI", role = Role.Button,
+                    onClick = { playClick(); onRestartSystemUi() }
                 )), insideMargin = PaddingValues(18.dp)) {
                 Text("等待连接", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(10.dp))
@@ -326,7 +388,7 @@ private fun SetupPage(connection: ConnectionStatus, retry: () -> Unit, onPreview
             }
             Spacer(Modifier.height(12.dp))
             Panel {
-                Button(onClick = retry) { Text("重试") }
+                Button(onClick = { playClick(); retry() }) { Text("重试") }
                 if (onPreviewChange != null) {
                     SwitchPreference(title = "应用内预览", checked = false, onCheckedChange = onPreviewChange)
                 }

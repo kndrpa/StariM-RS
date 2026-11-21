@@ -28,7 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -63,10 +63,11 @@ internal fun AboutPage(onOpenLicenses: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Box(
-                        Modifier.size(68.dp).background(Color(0xFFF2F2F2), RoundedCornerShape(17.dp)),
+                        Modifier.size(68.dp).background(colors.surfaceContainerHigh, RoundedCornerShape(17.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Image(painterResource(R.drawable.ic_launcher_mark), null, Modifier.size(56.dp))
+                        Image(painterResource(R.drawable.ic_launcher_mark), null, Modifier.size(56.dp),
+                            colorFilter = ColorFilter.tint(colors.onSurfaceContainerHigh))
                     }
                     Text(stringResource(R.string.app_name), Modifier.padding(top = 4.dp),
                         color = colors.onSurface, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
@@ -100,7 +101,8 @@ internal fun AboutPage(onOpenLicenses: () -> Unit) {
 @Composable
 internal fun AboutTile(title: String, icon: ImageVector, summary: String? = null, onClick: (() -> Unit)? = null) {
     val colors = MiuixTheme.colorScheme
-    val action = if (onClick == null) Modifier else Modifier.clickable(role = Role.Button, onClick = onClick)
+    val playClick = LocalClickSound.current
+    val action = if (onClick == null) Modifier else Modifier.clickable(role = Role.Button) { playClick(); onClick() }
     Card(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().then(action).defaultMinSize(minHeight = 60.dp)

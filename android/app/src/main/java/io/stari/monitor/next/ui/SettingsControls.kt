@@ -1,12 +1,18 @@
 package io.stari.monitor.next.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -17,17 +23,40 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Alignment
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.TextButton as MiuixTextButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
+import top.yukonga.miuix.kmp.preference.SwitchPreference as MiuixSwitchPreference
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowDialog
+
+internal val LocalClickSound = staticCompositionLocalOf<() -> Unit> { {} }
+
+@Composable
+internal fun TextButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    val playClick = LocalClickSound.current
+    MiuixTextButton(text = text, onClick = { playClick(); onClick() }, modifier = modifier, enabled = enabled)
+}
+
+@Composable
+internal fun SwitchPreference(title: String, checked: Boolean, summary: String? = null, enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit) {
+    val playClick = LocalClickSound.current
+    MiuixSwitchPreference(title = title, summary = summary, checked = checked, enabled = enabled,
+        onCheckedChange = { playClick(); onCheckedChange(it) })
+}
 
 /** Drafts remain local until the user applies them; only server echoes mark a value as saved. */
 @Composable
@@ -117,6 +146,28 @@ private fun formatLimit(value: Float, decimals: Int): String =
 
 @Composable
 internal fun Choice(title: String, values: List<String>, selected: Int, enabled: Boolean, summary: String? = null, choose: (Int) -> Unit) {
+    val playClick = LocalClickSound.current
     OverlayDropdownPreference(title = title, summary = summary, items = values, selectedIndex = selected.coerceIn(values.indices),
-        enabled = enabled, onSelectedIndexChange = choose)
+        enabled = enabled, onSelectedIndexChange = { playClick(); choose(it) })
+}
+
+@Composable
+internal fun ModeSelector(values: List<String>, selected: Int, modifier: Modifier = Modifier, choose: (Int) -> Unit) {
+    val colors = MiuixTheme.colorScheme
+    val playClick = LocalClickSound.current
+    Row(modifier.selectableGroup().clip(RoundedCornerShape(12.dp))
+        .background(colors.onSurfaceContainerVariant.copy(alpha = .10f)).padding(3.dp)) {
+        values.forEachIndexed { index, title ->
+            val active = selected == index
+            Box(Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
+                .background(if (active) colors.primary else Color.Transparent)
+                .selectable(selected = active, role = Role.RadioButton, onClick = {
+                    if (!active) { playClick(); choose(index) }
+                })
+                .heightIn(min = 44.dp).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                Text(title, color = if (active) colors.onPrimary else colors.onSurfaceContainerVariant,
+                    fontWeight = FontWeight.Medium)
+            }
+        }
+    }
 }

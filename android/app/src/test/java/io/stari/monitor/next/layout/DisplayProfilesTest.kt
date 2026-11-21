@@ -7,6 +7,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DisplayProfilesTest {
+    @Test fun chargingItemsReplaceInPlaceOrUseTheirOwnSlot() {
+        val ids = listOf("ram", "fps", "battery_current", "battery_voltage")
+        val config = Monitor.Configuration.newBuilder()
+            .addAllItems(ids.map { Monitor.Item.newBuilder().setId(it).build() }).build()
+        val profile = Monitor.DisplayProfile.newBuilder().setItemsPerRow(2)
+            .addAllItems(ids.mapIndexed { index, id ->
+                Monitor.ItemLayout.newBuilder().setId(id).setOrder(index).setEnabled(true)
+                    .setChargingOnly(index >= 2)
+                    .setChargingReplaces(if (id == "battery_current") "ram" else "")
+                    .build()
+            }).build()
+        val unplugged = DisplayProfiles.resolveCharging(config, profile, false)
+        val charging = DisplayProfiles.resolveCharging(config, profile, true)
+
+        assertEquals(listOf(listOf("ram", "fps")), DisplayProfiles.displayRows(config, unplugged).map { row -> row.map { it.id } })
+        assertEquals(listOf(listOf("battery_current", "fps"), listOf("battery_voltage")),
+            DisplayProfiles.displayRows(config, charging).map { row -> row.map { it.id } })
+        assertEquals(setOf("ram", "fps"), DisplayProfiles.sampledItems(unplugged))
+        assertEquals(setOf("battery_current", "battery_voltage", "fps"), DisplayProfiles.sampledItems(charging))
+        assertEquals("ram", profile.getItems(2).chargingReplaces)
+
+        val targetDisabled = profile.toBuilder().setItems(0, profile.getItems(0).toBuilder().setEnabled(false)).build()
+        assertEquals(listOf("fps", "battery_current", "battery_voltage"),
+            DisplayProfiles.resolveCharging(config, targetDisabled, true).itemsList.map { it.id })
+    }
+
     @Test fun samplingUsesOnlyEnabledLiveFieldsInTheSelectedOrientation() {
         val portrait = Monitor.DisplayProfile.newBuilder()
             .addItems(Monitor.ItemLayout.newBuilder().setId("cpu").setEnabled(true).setShowFrequency(true))

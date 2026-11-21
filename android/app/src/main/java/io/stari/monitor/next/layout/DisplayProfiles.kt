@@ -30,12 +30,7 @@ object DisplayProfiles {
     }
 
     @JvmStatic fun displayRows(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<List<Monitor.ItemLayout>> {
-        val configured = config.itemsList.associateBy { it.id }
-        val items = profile.itemsList.filter { layout ->
-            val item = configured[layout.id] ?: return@filter false
-            layout.enabled && (item.id != "cpu" && item.id != "gpu" || hasLabel(item) ||
-                layout.showBar || layout.showUsage || layout.showFrequency)
-        }.sortedBy { it.order }
+        val items = renderableItems(config, profile)
         return buildList {
             var start = 0
             while (start < items.size) {
@@ -44,6 +39,32 @@ object DisplayProfiles {
                 start = end
             }
         }
+    }
+
+    private fun renderableItems(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<Monitor.ItemLayout> {
+        val configured = config.itemsList.associateBy { it.id }
+        return profile.itemsList.filter { layout ->
+            val item = configured[layout.id] ?: return@filter false
+            layout.enabled && (item.id != "cpu" && item.id != "gpu" || hasLabel(item) ||
+                layout.showBar || layout.showUsage || layout.showFrequency)
+        }.sortedBy { it.order }
+    }
+
+    @JvmStatic
+    fun resolveCharging(config: Monitor.Configuration, profile: Monitor.DisplayProfile, charging: Boolean): Monitor.DisplayProfile {
+        if (profile.itemsList.none { it.enabled && it.chargingOnly }) return profile
+        val items = renderableItems(config, profile)
+        val normal = items.filterNot { it.chargingOnly }.associateBy { it.id }
+        if (!charging) return profile.toBuilder().clearItems().addAllItems(normal.values).build()
+
+        val replaced = mutableSetOf<String>()
+        val incoming = items.filter { it.chargingOnly }.map { item ->
+            val target = normal[item.chargingReplaces]
+            if (target != null && replaced.add(target.id)) item.toBuilder().setOrder(target.order).build() else item
+        }
+        return profile.toBuilder().clearItems()
+            .addAllItems((normal.values.filterNot { it.id in replaced } + incoming).sortedBy { it.order })
+            .build()
     }
 
     @JvmStatic

@@ -137,6 +137,8 @@ message ItemLayout {
   uint32 offset_right_dp = 13;
   uint32 offset_up_dp = 14;
   uint32 offset_down_dp = 15;
+  bool charging_only = 16;
+  string charging_replaces = 17; // Empty adds the item in its own slot.
 }
 message Item {
   string id = 1;

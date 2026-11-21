@@ -160,6 +160,8 @@ fn profile_from_flat(config: &Configuration) -> DisplayProfile {
                 offset_right_dp: 0,
                 offset_up_dp: 0,
                 offset_down_dp: 0,
+                charging_only: false,
+                charging_replaces: String::new(),
             })
             .collect(),
     }
@@ -307,6 +309,13 @@ fn validate_profile(profile: &DisplayProfile) -> Result<(), String> {
         if item.order >= IDS.len() as u32 || !orders.insert(item.order) {
             return Err("Orientation item order must be a permutation of 0–12".into());
         }
+        if !item.charging_replaces.is_empty()
+            && (!item.charging_only
+                || item.charging_replaces == item.id
+                || !IDS.contains(&item.charging_replaces.as_str()))
+        {
+            return Err(format!("Invalid charging replacement: {}", item.id));
+        }
         if item.offset_x_dp.unsigned_abs() > 1000
             || item.offset_y_dp.unsigned_abs() > 1000
             || item.offset_left_dp > 1000
@@ -376,6 +385,10 @@ struct ItemLayoutDto {
     show_frequency_unit: bool,
     bar_usage_gap_dp: f32,
     usage_frequency_gap_dp: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    charging_only: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    charging_replaces: String,
     #[serde(default)]
     #[serde(skip_serializing)]
     offset_left_dp: u32,
@@ -411,6 +424,8 @@ impl From<&ItemLayout> for ItemLayoutDto {
             show_frequency_unit: value.show_frequency_unit,
             bar_usage_gap_dp: value.bar_usage_gap_dp,
             usage_frequency_gap_dp: value.usage_frequency_gap_dp,
+            charging_only: value.charging_only,
+            charging_replaces: value.charging_replaces.clone(),
             offset_left_dp: 0,
             offset_right_dp: 0,
             offset_up_dp: 0,
@@ -440,6 +455,8 @@ impl From<ItemLayoutDto> for ItemLayout {
             show_frequency_unit: value.show_frequency_unit,
             bar_usage_gap_dp: value.bar_usage_gap_dp,
             usage_frequency_gap_dp: value.usage_frequency_gap_dp,
+            charging_only: value.charging_only,
+            charging_replaces: value.charging_replaces,
             offset_left_dp: 0,
             offset_right_dp: 0,
             offset_up_dp: 0,
@@ -651,6 +668,31 @@ mod tests {
         c.gpu_bar_colored = true;
         c.landscape_profile.as_mut().unwrap().items_per_row = 6;
         assert_eq!(import_config(&export_config(&c).unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn charging_rules_round_trip_and_validate_targets() {
+        let mut config = default_config();
+        let original = export_config(&config).unwrap();
+        assert!(!original.contains("charging_only"));
+        assert_eq!(import_config(&original).unwrap(), config);
+
+        let profile = config.portrait_profile.as_mut().unwrap();
+        let index = profile
+            .items
+            .iter()
+            .position(|item| item.id == "battery_current")
+            .unwrap();
+        profile.items[index].charging_only = true;
+        profile.items[index].charging_replaces = "ram".into();
+        assert_eq!(
+            import_config(&export_config(&config).unwrap()).unwrap(),
+            config
+        );
+
+        config.portrait_profile.as_mut().unwrap().items[index].charging_replaces =
+            "battery_current".into();
+        assert!(validate_config(&config).is_err());
     }
 
     #[test]

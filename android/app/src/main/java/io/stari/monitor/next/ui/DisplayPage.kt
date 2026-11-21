@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DragIndicator
@@ -36,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -56,9 +53,7 @@ import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.Switch
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -89,15 +84,21 @@ internal fun DisplayPage(
         else if (dragging != null) reorder.scrollWhileDragging()
     }
     val configuredItems = config.itemsList.associateBy { it.id }
-    val rowCount = DisplayProfiles.displayRows(config, profile).size.coerceAtLeast(1)
+    val rowCount = remember(config, profile) {
+        listOf(false, true).maxOf { charging ->
+            DisplayProfiles.displayRows(config, DisplayProfiles.resolveCharging(config, profile, charging)).size
+        }.coerceAtLeast(1)
+    }
 
     Column {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            OrientationSelector(landscape, Modifier.weight(1f)) {
+            ModeSelector(listOf("横屏", "竖屏"), if (landscape) 0 else 1, Modifier.weight(1f)) {
+                val nextLandscape = it == 0
+                if (landscape == nextLandscape) return@ModeSelector
                 reorder.cancel()
                 model.cancelLayoutPreview()
-                landscape = it
+                landscape = nextLandscape
                 expanded = null
             }
             TextButton(text = if (landscape) "复制竖屏布局" else "复制横屏布局", enabled = connected && reorder.order == null,
@@ -216,27 +217,11 @@ private fun ProfileSlider(model: MonitorViewModel, landscape: Boolean, title: St
 }
 
 @Composable
-private fun OrientationSelector(landscape: Boolean, modifier: Modifier, onSelect: (Boolean) -> Unit) {
-    Row(modifier.selectableGroup().clip(RoundedCornerShape(12.dp))
-        .background(MiuixTheme.colorScheme.onSurfaceContainerVariant.copy(alpha = .10f)).padding(3.dp)) {
-        listOf(true to "横屏", false to "竖屏").forEach { (isLandscape, title) ->
-            val selected = landscape == isLandscape
-            Box(Modifier.weight(1f).clip(RoundedCornerShape(9.dp))
-                .background(if (selected) MiuixTheme.colorScheme.primary else Color.Transparent)
-                .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(isLandscape) })
-                .heightIn(min = 44.dp), contentAlignment = Alignment.Center) {
-                Text(title, color = if (selected) Color.White else MiuixTheme.colorScheme.onSurfaceContainerVariant,
-                    fontWeight = FontWeight.Medium)
-            }
-        }
-    }
-}
-
-@Composable
 private fun SettingsGroupButton(title: String, expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val playClick = LocalClickSound.current
     Row(modifier.clip(RoundedCornerShape(12.dp))
         .background(MiuixTheme.colorScheme.onSurfaceContainerVariant.copy(alpha = .06f))
-        .clickable(role = Role.Button, onClick = onClick).heightIn(min = 44.dp).padding(horizontal = 12.dp),
+        .clickable(role = Role.Button) { playClick(); onClick() }.heightIn(min = 44.dp).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(title, modifier = Modifier.weight(1f), fontSize = 14.sp)
         Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
@@ -249,14 +234,15 @@ private fun ItemCard(item: Monitor.Item, layout: Monitor.ItemLayout, connected: 
     modifier: Modifier, handle: Modifier, movable: Boolean, dragging: Boolean,
     actions: List<CustomAccessibilityAction>, onToggle: () -> Unit,
     onEnabled: (Boolean) -> Unit, editor: @Composable () -> Unit) {
+    val playClick = LocalClickSound.current
     Card(modifier = modifier.fillMaxWidth(), insideMargin = PaddingValues(start = 14.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(enabled = connected) { onEnabled(!layout.enabled) }
+            Column(Modifier.weight(1f).clickable(enabled = connected) { playClick(); onEnabled(!layout.enabled) }
                 .padding(vertical = 8.dp)) {
                 Text(Metrics.name(item.id), fontSize = 16.sp, fontWeight = FontWeight.Medium)
             }
-            Switch(checked = layout.enabled, onCheckedChange = onEnabled, enabled = connected)
-            IconButton(onClick = onToggle, enabled = connected, modifier = Modifier.size(48.dp)) {
+            Switch(checked = layout.enabled, onCheckedChange = { playClick(); onEnabled(it) }, enabled = connected)
+            IconButton(onClick = { playClick(); onToggle() }, enabled = connected, modifier = Modifier.size(48.dp)) {
                 Icon(painter = painterResource(io.stari.monitor.next.R.drawable.ic_settings_24),
                     contentDescription = if (expanded) "收起设置" else "编辑设置",
                     tint = MiuixTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
@@ -282,6 +268,20 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
     updateLayout: (Monitor.ItemLayout.Builder.() -> Unit) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         EditorGroup("项目设置")
+        SwitchPreference(title = "仅充电时显示", checked = layout.chargingOnly, enabled = connected,
+            onCheckedChange = { only -> updateLayout {
+                setChargingOnly(only)
+                if (!only) clearChargingReplaces()
+            } })
+        if (layout.chargingOnly) {
+            val targets = DisplayProfiles.stored(config, landscape).itemsList
+                .filter { it.id != item.id && ((it.enabled && !it.chargingOnly) || it.id == layout.chargingReplaces) }
+                .sortedBy { it.order }.map { it.id }
+            Choice("充电时", listOf("直接添加") + targets.map { "替换${Metrics.name(it)}" },
+                targets.indexOf(layout.chargingReplaces) + 1, connected) { index ->
+                updateLayout { setChargingReplaces(targets.getOrNull(index - 1).orEmpty()) }
+            }
+        }
         DraftField("标签", item.label, connected,
             valid = { it.codePointCount(0, it.length) <= 24 && !it.any(Char::isISOControl) },
             summary = "留空隐藏", invalidMessage = "最多 24 个可见字符") {

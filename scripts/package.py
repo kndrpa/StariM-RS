@@ -5,8 +5,8 @@ import hashlib, json, shutil, struct, zipfile
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / 'android'
 RELEASES = ROOT / 'releases'
-VERSION = '1.0.0'
-VERSION_CODE = 33
+VERSION = '1.1.0'
+VERSION_CODE = 35
 APPLICATION_ID = 'io.stari.monitor.rs'
 
 def defined_classes(dex):

@@ -82,6 +82,8 @@ Rust core 创建和验证完整配置；Android 发送完整配置及 `expected_
 
 `HostController` 管理唯一 SystemUI 表面，切换 overlay/status bar 前先移除旧表面。`MonitorStrip` 只渲染配置和样本，不做 I/O。颜色桥接、窗口 API 和 FPS 回调都可能受 ROM 限制；失败应报告不可用或未挂载，不应影响其他指标。
 
+SystemUI 根据 Android 电池状态广播切换当前横竖屏的充电布局。充电中或接电且已充满时，仅充电显示的项目可加入布局，或占用一个常驻项目的位置。目标未显示或已被前一项替换时，充电项目按自己的顺序加入。监视条与采样需求从切换后的布局计算。应用内模拟充电复用相同规则。应用主题独立保存在普通应用偏好中。
+
 ## 诊断与 FPS
 
 FPS 需求由后端合并后通过 State 通知 SystemUI。SystemUI 仅在有需求、亮屏且可识别前台任务时注册系统 task FPS callback；切换任务或退出条件时注销。Root 侧优先解析 FPSGO 表头的 `currentFPS` 列，并缓存命中的节点；旧版面板节点只按 `fps:` 字段解析并在界面标记为“屏”。无可用来源时显示不可用，不用 Choreographer 帧回调冒充应用 FPS。后端校验宿主身份、task 来源和回调时间，超时后标记过期。

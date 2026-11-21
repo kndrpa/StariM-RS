@@ -2,6 +2,7 @@ package io.stari.monitor.next.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,8 +46,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun Dashboard(state: MonitorState, connection: ConnectionStatus, now: Long,
-    previewShowing: Boolean? = null, onRestartSystemUi: (() -> Unit)? = null) {
+    previewShowing: Boolean? = null, onRestartSystemUi: (() -> Unit)? = null,
+    dark: Boolean = isSystemInDarkTheme()) {
     val tick = now
+    val playClick = LocalClickSound.current
     val config = state.snapshot?.config
     val byId = remember(config?.itemsList) { config?.itemsList?.associateBy { it.id }.orEmpty() }
     val hasDataSource = previewShowing != null || connection.connected
@@ -65,11 +69,17 @@ internal fun Dashboard(state: MonitorState, connection: ConnectionStatus, now: L
         hostCurrent || previewShowing == false -> "未显示"
         else -> "等待连接"
     }
-    val statusBackground = when {
+    val colors = MiuixTheme.colorScheme
+    val statusBackground = if (dark) when {
+        working -> Color(0xFF36D167).copy(alpha = .17f).compositeOver(colors.surfaceContainer)
+        disabled -> Color(0xFFF72727).copy(alpha = .16f).compositeOver(colors.surfaceContainer)
+        else -> colors.surfaceContainer
+    } else when {
         working -> Color(0xFFDFFAE4)
         disabled -> Color(0xFFF8E8E5)
         else -> Color(0xFFF0F0F0)
     }
+    val statusText = if (dark) colors.onSurface else Color(0xFF111111)
     val statusIcon = when {
         working -> Icons.Rounded.CheckCircleOutline
         disabled -> Icons.Rounded.Cancel
@@ -86,7 +96,8 @@ internal fun Dashboard(state: MonitorState, connection: ConnectionStatus, now: L
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                 Card(modifier = Modifier.weight(2f).height(164.dp)
                     .then(if (onRestartSystemUi == null) Modifier else Modifier.clickable(
-                        onClickLabel = "重启 SystemUI", role = Role.Button, onClick = onRestartSystemUi
+                        onClickLabel = "重启 SystemUI", role = Role.Button,
+                        onClick = { playClick(); onRestartSystemUi() }
                     )),
                     colors = CardDefaults.defaultColors(color = statusBackground)) {
                     Box(Modifier.fillMaxSize()) {
@@ -101,14 +112,14 @@ internal fun Dashboard(state: MonitorState, connection: ConnectionStatus, now: L
                         Column(Modifier.fillMaxSize().padding(start = 20.dp, top = 18.dp, end = 16.dp, bottom = 16.dp),
                             verticalArrangement = Arrangement.SpaceBetween) {
                             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111111), maxLines = 2)
-                                Box(Modifier.background(Color(0x14111111), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp)) {
+                                Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = statusText, maxLines = 2)
+                                Box(Modifier.background(statusText.copy(alpha = .08f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp)) {
                                     Text(when (config?.gpuProfile) { "mtk" -> "MTK 模式"; "qualcomm" -> "高通模式"; else -> "GPU 自动模式" },
-                                        fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF111111), maxLines = 1)
+                                        fontSize = 12.sp, fontWeight = FontWeight.Bold, color = statusText, maxLines = 1)
                                 }
                             }
                             Text("版本：${BuildConfig.VERSION_NAME}", fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                                color = Color(0xFF111111).copy(alpha = .72f), maxLines = 1)
+                                color = statusText.copy(alpha = .72f), maxLines = 1)
                         }
                     }
                 }
@@ -199,7 +210,8 @@ private fun CpuCard(sample: Monitor.Sample?) {
                         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("${usage.toInt()}%", fontSize = 9.sp, color = MiuixTheme.colorScheme.onSurfaceContainerVariant, maxLines = 1)
                             Spacer(Modifier.height(4.dp))
-                            Box(Modifier.fillMaxWidth().height(60.dp).background(Color(0xFFE0E0E0), RoundedCornerShape(4.dp))) {
+                            Box(Modifier.fillMaxWidth().height(60.dp)
+                                .background(MiuixTheme.colorScheme.surfaceContainerHighest, RoundedCornerShape(4.dp))) {
                                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(usage / 100f)
                                     .background(usageColor(usage.toDouble()), RoundedCornerShape(4.dp)))
                             }

@@ -4,128 +4,148 @@ import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.SideEffect
 import androidx.core.view.WindowCompat
+import androidx.core.content.edit
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.saveable.listSaver
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.nav.core.LocalNavTransitionScope
+import top.yukonga.miuix.kmp.nav.core.NavDisplay
+import top.yukonga.miuix.kmp.nav.core.NavDisplayEffects
+import top.yukonga.miuix.kmp.nav.core.NavKey
+import top.yukonga.miuix.kmp.nav.core.navBackStackOf
+import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
+import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
+import top.yukonga.miuix.kmp.nav.transition.NavTransitions
+import top.yukonga.miuix.kmp.utils.PagerGestureNestedScrollConnection
+import top.yukonga.miuix.kmp.utils.PagerNavigationSpringSpec
+import top.yukonga.miuix.kmp.utils.springAnimateToPage
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import android.view.HapticFeedbackConstants
+import android.content.SharedPreferences
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.os.SystemClock
 import android.view.SoundEffectConstants
 import android.content.res.Configuration
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Speed
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold as MaterialScaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import io.stari.monitor.next.data.ConnectionStatus
-import io.stari.monitor.next.data.MonitorState
 import io.stari.monitor.next.protocol.Monitor
-import io.stari.monitor.next.diagnostics.DiagnosticBundle
+import io.stari.monitor.next.layout.customTextColor
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.systemui.AppPreviewStrip
-import java.io.IOException
-import java.io.ByteArrayOutputStream
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.NavigationBar
-import top.yukonga.miuix.kmp.basic.NavigationBarItem
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.SmallTopAppBar
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.ThemeController
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 fun NextApp(model: MonitorViewModel) {
     val context = LocalContext.current
     val view = LocalView.current
     val preferences = remember(context) { context.getSharedPreferences("appearance", Context.MODE_PRIVATE) }
-    var theme by remember(preferences) {
-        val saved = preferences.getString("theme", null)
-        mutableStateOf(AppThemeMode.entries.firstOrNull { it.name == saved } ?: AppThemeMode.SYSTEM)
+    val localSettings by model.localSettings.collectAsStateWithLifecycle()
+    val (appearance, homeLayout) = localSettings
+    val openBackup = rememberBackupDocuments(model)
+    DiagnosticDeliveryHost(model)
+    val playClick: () -> Unit = remember(view, appearance.sounds, appearance.haptics) {
+        {
+            if (appearance.sounds) view.playSoundEffect(SoundEffectConstants.CLICK)
+            if (appearance.haptics) view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        }
     }
-    var clickSounds by remember(preferences) { mutableStateOf(preferences.getBoolean("click_sounds", false)) }
-    val onClickSoundsChange: (Boolean) -> Unit = { enabled ->
-        clickSounds = enabled
-        preferences.edit().putBoolean("click_sounds", enabled).apply()
-    }
-    val playClick = remember(view) {
-        { view.playSoundEffect(SoundEffectConstants.CLICK) }
-    }
-    val onThemeChange: (AppThemeMode) -> Unit = { selected ->
-        theme = selected
-        preferences.edit().putString("theme", selected.name).apply()
-    }
-    val dark = when (theme) {
+    val dark = when (appearance.theme) {
         AppThemeMode.SYSTEM -> isSystemInDarkTheme()
         AppThemeMode.LIGHT -> false
         AppThemeMode.DARK -> true
     }
-    val controller = remember(dark) { ThemeController(if (dark) ColorSchemeMode.Dark else ColorSchemeMode.Light) }
+    val options = appearance
+    val density = LocalDensity.current
+    val scaledDensity = remember(density, options.scale) {
+        Density(density.density * options.scale / 100f, density.fontScale)
+    }
+    var systemMotion by remember { mutableStateOf(true) }
+    androidx.compose.runtime.DisposableEffect(context) {
+        val uri = android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.ANIMATOR_DURATION_SCALE)
+        fun update() {
+            systemMotion = android.provider.Settings.Global.getFloat(context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+        }
+        val observer = AnimatorScaleObserver(::update)
+        context.contentResolver.registerContentObserver(uri, false, observer)
+        update()
+        onDispose { context.contentResolver.unregisterContentObserver(observer) }
+    }
+    val animatePages = when (options.motion) {
+        AppMotion.SYSTEM -> systemMotion
+        AppMotion.FULL -> true
+        AppMotion.REDUCED -> false
+    }
     SideEffect {
-        view.isSoundEffectsEnabled = clickSounds
+        view.isSoundEffectsEnabled = options.sounds
+        view.isHapticFeedbackEnabled = options.haptics
         (context as? Activity)?.window?.let { window ->
             WindowCompat.getInsetsController(window, window.decorView).apply {
                 isAppearanceLightStatusBars = !dark
@@ -133,222 +153,424 @@ fun NextApp(model: MonitorViewModel) {
             }
         }
     }
-    StariTheme(controller, playClick) {
-        val state by model.state.collectAsStateWithLifecycle()
-        val connection by model.connection.collectAsStateWithLifecycle()
-        val diagnosticBusy by model.diagnosticBusy.collectAsStateWithLifecycle()
-        val preview by model.preview.collectAsStateWithLifecycle()
-        val layoutPreview by model.layoutPreview.collectAsStateWithLifecycle()
-        var previewCharging by rememberSaveable { mutableStateOf(false) }
-        val config = preview ?: state.snapshot?.config
-        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val stripConfig = preview?.takeIf { it.enabled && (if (landscape) it.showLandscape else it.showPortrait) }
-        val stripProfile = stripConfig?.let {
-            val profile = layoutPreview?.takeIf { update -> update.landscape == landscape }?.profile
-                ?: DisplayProfiles.stored(it, landscape)
-            DisplayProfiles.resolveCharging(it, profile, previewCharging)
-                .takeIf { layout -> DisplayProfiles.displayRows(it, layout).isNotEmpty() }
-        }
-        val simulating = preview != null
-        var tab by rememberSaveable { mutableIntStateOf(0) }
-        var settingsPage by rememberSaveable { mutableIntStateOf(0) }
-        var restartSystemUi by rememberSaveable { mutableStateOf(false) }
-        var reset by remember { mutableStateOf(false) }
-        var imported by remember { mutableStateOf<String?>(null) }
-        val simulated = previewSamples(preview, stripProfile, tab == 0 && preview?.homeEnabled == true, previewCharging)
-        val now = SystemClock.elapsedRealtime()
-        val scope = rememberCoroutineScope()
-        val diagnosticPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-            val archive = model.pendingDiagnostic
-            model.pendingDiagnostic = null
-            if (uri != null) scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        check(archive?.isFile == true) { "日志文件已失效，请重新导出" }
-                        context.contentResolver.openOutputStream(uri, "wt")?.use { output -> archive.inputStream().use { it.copyTo(output) } }
-                            ?: throw IOException("无法写入所选位置")
-                    }
-                }.onSuccess { model.notice("诊断日志已保存") }.onFailure { model.notice(it.message ?: "导出失败") }
-            }
-        }
-        val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-            val backup = model.pendingBackup
-            model.pendingBackup = null
-            if (uri != null && backup != null) scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use { it.write(backup) }
-                            ?: throw IOException("无法写入所选位置")
-                    }
-                }.onSuccess { model.notice("配置备份已保存") }.onFailure { model.notice(it.message ?: "导出失败") }
-            }
-        }
-        val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
-                            val output = ByteArrayOutputStream()
-                            val buffer = ByteArray(8192)
-                            while (output.size() <= 131_072) {
-                                val size = input.read(buffer, 0, minOf(buffer.size, 131_073 - output.size()))
-                                if (size < 0) break
-                                output.write(buffer, 0, size)
-                            }
-                            output.toByteArray()
-                        } ?: throw IOException("无法读取备份")
-                        if (bytes.size > 131_072) throw IOException("备份超过 128 KiB 限制")
-                        bytes.toString(Charsets.UTF_8)
-                    }
-                }.onSuccess { imported = it }.onFailure { model.notice(it.message ?: "读取失败") }
-            }
-        }
-        val aboutSubpage = tab == 2 && settingsPage >= 2
-        val backToSettings = {
-            settingsPage = when (settingsPage) {
-                4, 5 -> 3
-                3 -> 2
-                else -> 0
-            }
-        }
-        BackHandler(enabled = tab == 2 && settingsPage != 0, onBack = backToSettings)
-        LaunchedEffect(tab, simulating) { model.showDashboard(tab == 0 && !simulating) }
-        val titles = listOf("主页", "状态栏", "设置")
-        val icons = remember { (0..2).map(::tabIcon) }
-        Scaffold(
-            topBar = {
-                val title = when {
-                    tab == 0 -> androidx.compose.ui.res.stringResource(io.stari.monitor.next.R.string.app_name)
-                    tab == 1 -> "状态栏"
-                    settingsPage == 1 -> "诊断"
-                    settingsPage == 2 -> "关于"
-                    settingsPage == 3 -> "开源许可"
-                    settingsPage == 4 -> "项目许可证"
-                    settingsPage == 5 -> "第三方许可全文"
-                    else -> "设置"
+    CompositionLocalProvider(
+        LocalClickSound provides playClick,
+        LocalDensity provides scaledDensity,
+        LocalAppUiStyle provides options.uiStyle,
+        LocalAppDark provides dark,
+        LocalAppHaptics provides options.haptics,
+    ) {
+        StariTheme(options, dark) {
+            val currentContent by rememberUpdatedState<@Composable () -> Unit>({
+                MonitorApplication(model, options, homeLayout, dark, animatePages, preferences, openBackup)
+            })
+            // Keep the current tab and navigation stack when switching Scaffold implementations.
+            val appContent = remember { movableContentOf { currentContent() } }
+            val insets = WindowInsets(0, 0, 0, 0)
+            if (options.uiStyle == AppUiStyle.MATERIAL) {
+                MaterialScaffold(contentWindowInsets = insets, containerColor = MaterialTheme.colorScheme.background) { padding ->
+                    Box(Modifier.padding(padding)) { appContent() }
                 }
-                if (aboutSubpage || (stripConfig != null && stripProfile != null)) {
-                    Column(Modifier.windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))) {
-                        if (stripConfig != null && stripProfile != null) {
-                            val tint = if (stripConfig.autoTint) MiuixTheme.colorScheme.onBackground.toArgb() else stripConfig.textColor
-                            AppPreviewStrip(stripConfig, stripProfile, tint, simulated, Modifier.fillMaxWidth())
-                        }
-                        if (aboutSubpage) {
-                            Row(Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    IconButton(onClick = { playClick(); backToSettings() }) {
-                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回",
-                                        tint = MiuixTheme.colorScheme.onBackground)
-                                }
-                                Text(title, fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        } else SmallTopAppBar(title = title)
-                    }
-                } else {
-                    SmallTopAppBar(title = title)
-                }
-            },
-            bottomBar = {
-                Column(Modifier.fillMaxWidth()) {
-                    if (simulating) Text("模拟数据", fontSize = 11.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceContainerVariant,
-                        modifier = Modifier.align(Alignment.End).padding(end = 16.dp, bottom = 4.dp))
-                    if (!aboutSubpage) {
-                        NavigationBar {
-                            titles.forEachIndexed { index, title -> NavigationBarItem(
-                                selected = tab == index, onClick = {
-                                    playClick()
-                                    tab = index
-                                    if (index == 2) settingsPage = 0
-                                },
-                                icon = icons[index], label = title
-                            ) }
-                        }
-                    } else Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
-                }
-            }
-        ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                state.notice?.let { message ->
-                    Card(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp), insideMargin = PaddingValues(12.dp)) {
-                        Text(message, fontSize = 14.sp)
-                        TextButton(text = "知道了", onClick = model::clearNotice)
-                    }
-                }
-                if (tab == 2 && settingsPage == 1) {
-                    TextButton(text = "‹ 设置",
-                        onClick = backToSettings, modifier = Modifier.padding(start = 16.dp, top = 4.dp))
-                }
-                when {
-                    tab == 2 && settingsPage == 2 -> AboutPage { settingsPage = 3 }
-                    tab == 2 && settingsPage == 3 -> LicenseListPage(
-                        onOpenProjectLicense = { settingsPage = 4 }, onOpenNotices = { settingsPage = 5 })
-                    tab == 2 && settingsPage >= 4 -> LicenseTextPage(thirdParty = settingsPage == 5)
-                    config == null -> SetupPage(connection, model::retry,
-                        model::setPreview.takeIf { model.supportsPreview },
-                        onRestartSystemUi = if (tab == 0) ({ restartSystemUi = true }) else null,
-                        settings = if (tab == 2) ({
-                            AppearanceSettings(theme, onThemeChange, clickSounds, onClickSoundsChange)
-                        }) else null,
-                        onOpenAbout = if (tab == 2) ({ settingsPage = 2 }) else null)
-                    tab == 0 -> {
-                        val dashboardState = if (preview == null) state else state.copy(
-                            snapshot = Monitor.State.newBuilder().setConfig(config).build(),
-                            samples = simulated, receivedAt = simulated.values.maxOfOrNull { it.boottimeMs } ?: 0)
-                        Dashboard(
-                            dashboardState, connection, now, previewShowing = preview?.let { stripProfile != null },
-                            onRestartSystemUi = { restartSystemUi = true }, dark = dark
-                        )
-                    }
-                    tab == 1 -> DisplayPage(config, connection.connected || preview != null, model)
-                    else -> when (settingsPage) {
-                        1 -> DiagnosticsPage(state, connection, now, model, diagnosticBusy,
-                            onCopy = {
-                                (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                                    .setPrimaryClip(ClipData.newPlainText("Stari 诊断", Metrics.diagnostic(state, connection.message)))
-                                model.notice("诊断信息已复制")
-                            }, onExport = {
-                                model.diagnostics { archive -> model.pendingDiagnostic = archive; diagnosticPicker.launch(archive.name) }
-                            }, onShare = {
-                                model.diagnostics { archive -> context.startActivity(Intent.createChooser(DiagnosticBundle.shareIntent(context, archive), "分享诊断日志")) }
-                            })
-                        else -> SettingsPage(config, connection.connected || preview != null, model,
-                            onExport = { model.exportConfig { json -> model.pendingBackup = json; withContext(Dispatchers.Main) { exportPicker.launch("starim-rs.json") } } },
-                            onImport = { importPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
-                            onReset = { reset = true }, onRestartSystemUi = model::restartSystemUi,
-                            onOpenDiagnostics = { settingsPage = 1 }, onOpenAbout = { settingsPage = 2 },
-                            preview = preview != null, onPreviewChange = model::setPreview.takeIf { model.supportsPreview },
-                            previewCharging = previewCharging, onPreviewChargingChange = { previewCharging = it },
-                            appearanceSettings = {
-                                AppearanceSettings(theme, onThemeChange, clickSounds, onClickSoundsChange)
-                            })
-                    }
-                }
-            }
-        }
-        WindowDialog(show = restartSystemUi, title = "重启 SystemUI？", onDismissRequest = { restartSystemUi = false }) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(text = "取消", onClick = { restartSystemUi = false }, modifier = Modifier.weight(1f))
-                TextButton(text = "重启", onClick = {
-                    restartSystemUi = false
-                    model.restartSystemUi()
-                }, modifier = Modifier.weight(1f))
-            }
-        }
-        WindowDialog(show = reset, title = "恢复默认设置？", summary = "重置全部设置。", onDismissRequest = { reset = false }) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(text = "取消", onClick = { reset = false }, modifier = Modifier.weight(1f))
-                TextButton(text = "恢复默认", onClick = { reset = false; model.reset() }, modifier = Modifier.weight(1f))
-            }
-        }
-        WindowDialog(show = imported != null, title = "导入此配置？", summary = "将替换当前设置。", onDismissRequest = { imported = null }) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(text = "取消", onClick = { imported = null }, modifier = Modifier.weight(1f))
-                TextButton(text = "导入", onClick = { imported?.let(model::importConfig); imported = null }, modifier = Modifier.weight(1f))
+            } else {
+                Scaffold(contentWindowInsets = insets) { appContent() }
             }
         }
     }
+}
+
+@Composable
+private fun MonitorApplication(
+    model: MonitorViewModel,
+    options: AppAppearance,
+    homeLayout: HomeLayout,
+    dark: Boolean,
+    animatePages: Boolean,
+    preferences: SharedPreferences,
+    openBackup: () -> Unit,
+) {
+    val saveAppearance: (AppAppearance) -> Unit = { model.saveLocal(it, null) }
+    val saveHome: (HomeLayout) -> Unit = { model.saveLocal(null, it) }
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    fun openFeedback() {
+        try {
+            uriHandler.openUri("$GITHUB_REPOSITORY_URL/issues")
+        } catch (_: IllegalArgumentException) {
+            model.showError("无法打开 GitHub 反馈页面")
+        }
+    }
+    val state = model.state.collectAsStateWithLifecycle()
+    val connection by model.connection.collectAsStateWithLifecycle()
+    var checkUpdates by remember(preferences) { mutableStateOf(preferences.getBoolean("check_updates", true)) }
+    val releaseUpdate by model.releaseUpdate.collectAsStateWithLifecycle()
+    val appUpdate = releaseUpdate.takeIf { checkUpdates }
+    LaunchedEffect(checkUpdates) {
+        if (checkUpdates) model.checkForUpdate()
+    }
+    val preview by model.preview.collectAsStateWithLifecycle()
+    val layoutPreview by model.layoutPreview.collectAsStateWithLifecycle()
+    var previewCharging by rememberSaveable { mutableStateOf(false) }
+    val savedConfig by remember(state) {
+        derivedStateOf(structuralEqualityPolicy()) { state.value.snapshot?.config }
+    }
+    val hasCheckpoint by remember(state) {
+        derivedStateOf { state.value.snapshot?.configCheckpointAvailable == true }
+    }
+    val config = preview ?: savedConfig
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val stripConfig = preview?.takeIf { it.enabled && (if (landscape) it.showLandscape else it.showPortrait) }
+    val stripProfile = remember(stripConfig, layoutPreview, landscape, previewCharging) {
+        stripConfig?.let { config ->
+            val profile = layoutPreview?.takeIf { it.landscape == landscape }?.profile
+                ?: DisplayProfiles.stored(config, landscape)
+            DisplayProfiles.resolveCharging(config, profile, previewCharging)
+                .takeIf { DisplayProfiles.hasVisibleItems(config, it) }
+        }
+    }
+    val simulating = preview != null
+    val initialPage = remember { if (options.rememberPage) preferences.getInt("last_page", 0).coerceIn(0, AppTabs.lastIndex) else 0 }
+    val pager = rememberPagerState(initialPage = initialPage) { AppTabs.size }
+    val tab = pager.settledPage
+    val backStack = rememberSaveable(saver = listSaver(
+        save = { stack -> stack.map { (it as AppRoute).name } },
+        restore = { saved ->
+            val routes = AppRoute.entries.associateBy { it.name }
+            val restored = saved.mapNotNull(routes::get).ifEmpty { listOf(AppRoute.MAIN) }
+            navBackStackOf(*restored.toTypedArray())
+        },
+    )) { navBackStackOf(AppRoute.MAIN) }
+    fun open(route: AppRoute) {
+        if (route !in backStack) backStack.add(route)
+    }
+    fun goBack() {
+        if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+    }
+    val atMain = backStack.size == 1
+    var bottomBarHeight by remember { mutableIntStateOf(0) }
+    var showingSnackbar by remember { mutableStateOf(false) }
+    val snackbarBackdrop = rememberAppBackdrop(
+        showingSnackbar && options.uiStyle == AppUiStyle.MIUIX,
+        MiuixTheme.colorScheme.surface,
+    )
+    var restartSystemUi by rememberSaveable { mutableStateOf(false) }
+    val reloadingMonitor by model.reloadingMonitor.collectAsStateWithLifecycle()
+    val restartingSystemUi by model.restartingSystemUi.collectAsStateWithLifecycle()
+    val requestSystemUiRestart = {
+        if (!reloadingMonitor && !restartingSystemUi) restartSystemUi = true
+    }
+    var swipeLocks by remember { mutableIntStateOf(0) }
+    val lockPageSwipe: (Boolean) -> Unit = remember { { blocked -> swipeLocks += if (blocked) 1 else -1 } }
+    val canPage: () -> Boolean = remember { { swipeLocks == 0 } }
+    var pageAnimation by remember { mutableStateOf<Job?>(null) }
+    var selectedTab by remember { mutableStateOf<Int?>(null) }
+    val mainPages = rememberSaveableStateHolder()
+    val homeVisible = atMain && tab == 0
+    val diagnosticsVisible = backStack.lastOrNull() == AppRoute.DIAGNOSTICS
+    val diagnosticMetrics by model.diagnosticMetrics.collectAsStateWithLifecycle()
+    val visibleHomeMetrics = remember(homeVisible, homeLayout) {
+        if (homeVisible) homeLayout.visibleMetrics() else emptySet()
+    }
+    val simulated = previewSamples(preview, stripProfile, visibleHomeMetrics, previewCharging)
+    val scope = rememberCoroutineScope()
+    val useRail = useAppNavigationRail(options)
+    var railExpanded by remember(preferences) { mutableStateOf(preferences.getBoolean("rail_expanded", false)) }
+    fun selectTab(index: Int) {
+        if (index == (selectedTab ?: pager.currentPage)) return
+        pageAnimation?.cancel()
+        selectedTab = index
+        val animation = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (animatePages && !useRail) pager.springAnimateToPage(index)
+                else pager.scrollToPage(index)
+            } finally {
+                if (pageAnimation === coroutineContext.job) {
+                    selectedTab = null
+                    pageAnimation = null
+                }
+            }
+        }
+        pageAnimation = animation
+        animation.start()
+    }
+    LaunchedEffect(visibleHomeMetrics, diagnosticsVisible, diagnosticMetrics, simulating) {
+        model.setVisibleReadings(if (simulating) emptySet() else visibleHomeMetrics,
+            diagnosticsVisible && !simulating,
+            if (diagnosticsVisible) diagnosticMetrics else emptySet(),
+        )
+    }
+    LaunchedEffect(tab, options.rememberPage) {
+        if (options.rememberPage) preferences.edit { putInt("last_page", tab) }
+    }
+
+    val navPadding = appBottomInsets().asPaddingValues().calculateBottomPadding()
+    val hasPreviewStrip = stripConfig != null && stripProfile != null
+    val topInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top)
+    val swipeBack = when {
+        !options.swipeDismiss -> NavSwipeDirection.None
+        LocalLayoutDirection.current == LayoutDirection.Rtl -> NavSwipeDirection.RightToLeft
+        else -> NavSwipeDirection.LeftToRight
+    }
+    val appTitle = androidx.compose.ui.res.stringResource(io.stari.monitor.next.R.string.app_name)
+    val material = options.uiStyle == AppUiStyle.MATERIAL
+    val background = if (material) MaterialTheme.colorScheme.background else MiuixTheme.colorScheme.surface
+    Box(Modifier.fillMaxSize().background(background)
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+        Column(Modifier.fillMaxSize()) {
+            if (stripConfig != null && stripProfile != null) {
+                val onBackground = if (material) MaterialTheme.colorScheme.onBackground else MiuixTheme.colorScheme.onBackground
+                val tint = stripConfig.customTextColor(dark) ?: onBackground.toArgb()
+                AppPreviewStrip(stripConfig, stripProfile, tint, simulated, Modifier.windowInsetsPadding(topInsets).fillMaxWidth())
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()
+                .then(if (hasPreviewStrip) Modifier.consumeWindowInsets(topInsets) else Modifier)) {
+                NavDisplay(
+                    backStack = backStack,
+                    modifier = Modifier.fillMaxSize().captureBackdrop(snackbarBackdrop),
+                    onBack = ::goBack,
+                    transition = if (animatePages) NavTransitions.MiuixDefault else NavTransitions.None,
+                    effects = NavDisplayEffects(cornerClipRadius = rememberNavSystemCornerRadius()),
+                ) {
+                    // Match KernelSU Style UI Kit's NavDisplay and main-page back dispatch.
+                    entry<AppRoute>(contentKey = { it.name }, swipeDismiss = swipeBack) { route ->
+                        if (route == AppRoute.MAIN) {
+                            NavigationBackHandler(
+                                state = rememberNavigationEventState(NavigationEventInfo.None),
+                                isBackEnabled = atMain && (selectedTab ?: pager.currentPage) != 0,
+                                onBackCompleted = { selectTab(0) },
+                            )
+                            var contentReady by remember { mutableStateOf(false) }
+                            if (!contentReady) {
+                                val transitionRunning = LocalNavTransitionScope.current.isRunning
+                                LaunchedEffect(transitionRunning) {
+                                    if (!transitionRunning) {
+                                        withFrameNanos { }
+                                        contentReady = true
+                                    }
+                                }
+                            }
+                            val backdrop = rememberAppBackdrop(!useRail && !material && when (options.bottomBar) {
+                                BottomBarStyle.DOCKED -> options.blurTop
+                                BottomBarStyle.FLOATING -> false
+                                BottomBarStyle.FROSTED -> true
+                            }, background)
+                            val previewBadge: @Composable () -> Unit = {
+                                if (simulating) Text("模拟数据", fontSize = 11.sp, color = appSecondaryTextColor(),
+                                    modifier = Modifier.padding(end = 16.dp, bottom = 4.dp)
+                                        .background(background, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp))
+                            }
+                            val bottomBar: @Composable () -> Unit = {
+                                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    if (simulating) Box(Modifier.align(Alignment.End)) { previewBadge() }
+                                    AppBottomBar(options,
+                                        selectedTab ?: pager.currentPage, ::selectTab, backdrop, animatePages,
+                                        modifier = Modifier.onSizeChanged { bottomBarHeight = it.height })
+                                }
+                            }
+                            val pagerContent: @Composable (PaddingValues) -> Unit = { padding ->
+                                val pagerMode = options.pageGesture.takeIf { atMain && it != PageGesture.OFF }
+                                    ?.let { if (it == PageGesture.CROSS_AXIS && !animatePages) PageGesture.NATIVE else it }
+                                val crossAxis = pagerMode == PageGesture.CROSS_AXIS
+                                CompositionLocalProvider(
+                                    LocalAppBottomPadding provides padding.calculateBottomPadding(),
+                                    LocalPageSwipeLock provides lockPageSwipe.takeIf { pagerMode != null },
+                                ) {
+                                    HorizontalPager(
+                                        state = pager,
+                                        modifier = Modifier.fillMaxSize().kitPageGestures(pager, pagerMode, canPage)
+                                            .captureBackdrop(backdrop),
+                                        userScrollEnabled = pagerMode != null && !crossAxis,
+                                        pageNestedScrollConnection = if (crossAxis) PagerGestureNestedScrollConnection
+                                            else PagerDefaults.pageNestedScrollConnection(pager, Orientation.Horizontal),
+                                        flingBehavior = PagerDefaults.flingBehavior(
+                                            state = pager,
+                                            snapAnimationSpec = if (animatePages) PagerNavigationSpringSpec
+                                                else androidx.compose.animation.core.snap(),
+                                        ),
+                                        beyondViewportPageCount = if (contentReady) 1 else 0,
+                                        overscrollEffect = null,
+                                    ) { page ->
+                                        mainPages.SaveableStateProvider(page) {
+                                            if (page == tab || contentReady || pager.isScrollInProgress) AppPage(
+                                                if (page == 0) appTitle else AppTabs[page], options,
+                                            ) {
+                                                when {
+                                                    page == 2 -> SettingsPage(
+                                                        config = config,
+                                                        connection = connection,
+                                                        model = model,
+                                                        style = options.uiStyle,
+                                                        onStyleChange = { saveAppearance(options.copy(uiStyle = it)) },
+                                                        onRestartSystemUi = requestSystemUiRestart,
+                                                        onOpenAppearance = { open(AppRoute.APPEARANCE) },
+                                                        onOpenHomeLayout = { open(AppRoute.HOME_LAYOUT) },
+                                                        onOpenDataSources = { open(AppRoute.DATA_SOURCES) },
+                                                        onOpenBackup = { open(AppRoute.BACKUP) },
+                                                        onOpenDiagnostics = {
+                                                            open(AppRoute.DIAGNOSTICS)
+                                                            if (connection.connected && !simulating) model.refresh()
+                                                        },
+                                                        onOpenAbout = { open(AppRoute.ABOUT) },
+                                                        checkUpdates = checkUpdates,
+                                                        onCheckUpdatesChange = {
+                                                            checkUpdates = it
+                                                            preferences.edit { putBoolean("check_updates", it) }
+                                                        },
+                                                        preview = simulating,
+                                                        previewCharging = previewCharging,
+                                                        onPreviewChargingChange = { previewCharging = it },
+                                                    )
+                                                    config == null -> SetupPage(connection, model::retry,
+                                                        model::setPreview.takeIf { model.supportsPreview },
+                                                        onRestartSystemUi = if (page == 0) requestSystemUiRestart else null,
+                                                        onOpenPermissions = if (page == 0) ({ open(AppRoute.PERMISSIONS) }) else null,
+                                                        update = appUpdate.takeIf { page == 0 }, onError = model::showError)
+                                                    page == 0 -> Dashboard(
+                                                        config, state, connection, homeVisible, simulated,
+                                                        previewShowing = preview?.let { stripProfile != null },
+                                                        onRestartSystemUi = requestSystemUiRestart, dark = dark, layout = homeLayout,
+                                                        onOpenPermissions = { open(AppRoute.PERMISSIONS) },
+                                                        update = appUpdate, onError = model::showError,
+                                                    )
+                                                    else -> DisplayPage(config, connection.connected || simulating, model)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            val insets = WindowInsets(0, 0, 0, 0)
+                            if (useRail) {
+                                Row(Modifier.fillMaxSize()) {
+                                    AppNavigationRail(material, selectedTab ?: pager.currentPage, ::selectTab, railExpanded) {
+                                        if (railExpanded != it) {
+                                            railExpanded = it
+                                            preferences.edit { putBoolean("rail_expanded", it) }
+                                        }
+                                    }
+                                    Column(Modifier.weight(1f).fillMaxSize()) {
+                                        Box(Modifier.weight(1f)) {
+                                            pagerContent(PaddingValues(bottom = if (simulating) 0.dp else navPadding))
+                                        }
+                                        if (simulating) Box(Modifier.align(Alignment.End).padding(bottom = navPadding)) {
+                                            previewBadge()
+                                        }
+                                    }
+                                }
+                            } else if (material) {
+                                MaterialScaffold(
+                                    bottomBar = bottomBar, contentWindowInsets = insets, content = pagerContent,
+                                )
+                            } else {
+                                Scaffold(bottomBar = bottomBar, contentWindowInsets = insets,
+                                    popupHost = {}, content = pagerContent)
+                            }
+                        } else {
+                            NavigationBackHandler(
+                                state = rememberNavigationEventState(NavigationEventInfo.None),
+                                isBackEnabled = !options.predictiveBack && backStack.lastOrNull() == route,
+                                onBackCompleted = ::goBack,
+                            )
+                            CompositionLocalProvider(LocalAppBottomPadding provides navPadding) {
+                                AppPage(route.title, options, onBack = ::goBack,
+                                    largeTitle = route == AppRoute.APPEARANCE,
+                                    startCollapsed = material && route == AppRoute.APPEARANCE) {
+                                    when (route) {
+                                        AppRoute.MAIN -> Unit
+                                        AppRoute.ABOUT -> AboutPage(
+                                            model,
+                                            onOpenFeedback = ::openFeedback,
+                                            onOpenLicenses = { open(AppRoute.LICENSES) },
+                                        )
+                                        AppRoute.APPEARANCE -> AppearancePage(options, dark, saveAppearance)
+                                        AppRoute.HOME_LAYOUT -> HomeLayoutPage(homeLayout, saveHome)
+                                        AppRoute.DATA_SOURCES -> DataSourcesPage(config, connection.connected || simulating, model)
+                                        AppRoute.BACKUP -> BackupPage(
+                                            model, canBackUpMonitor = connection.connected && !simulating,
+                                            canResetMonitor = connection.connected || simulating,
+                                            hasCheckpoint = hasCheckpoint, onImport = openBackup,
+                                        )
+                                        AppRoute.PERMISSIONS -> PermissionsPage(
+                                            connection, state, simulating, onRetry = model::retry,
+                                            onRestartSystemUi = requestSystemUiRestart,
+                                        )
+                                        AppRoute.LICENSES -> LicenseListPage(
+                                            onOpenProjectLicense = { open(AppRoute.PROJECT_LICENSE) },
+                                            onOpenNotices = { open(AppRoute.NOTICES) })
+                                        AppRoute.PROJECT_LICENSE, AppRoute.NOTICES ->
+                                            LicenseTextPage(thirdParty = route == AppRoute.NOTICES)
+                                        AppRoute.DIAGNOSTICS -> {
+                                            val module by model.systemUiModule.collectAsStateWithLifecycle()
+                                            val recoveryPid by model.reloadRecoveryPid.collectAsStateWithLifecycle()
+                                            val diagnosticBusy by model.diagnosticBusy.collectAsStateWithLifecycle()
+                                            val captureBusy by model.fpsCaptureBusy.collectAsStateWithLifecycle()
+                                            val settings by model.recordingSettings.collectAsStateWithLifecycle()
+                                            val incidentAt by model.incidentAt.collectAsStateWithLifecycle()
+                                            DiagnosticsPage(
+                                                snapshot = rememberDiagnosticSnapshot(state.value, connection, simulating),
+                                                module = module, reloading = reloadingMonitor, restarting = restartingSystemUi,
+                                                reloadNeedsRecovery = recoveryPid != null, diagnosticMetrics = diagnosticMetrics,
+                                                settings = settings, incidentAt = incidentAt,
+                                                collecting = diagnosticBusy, captureBusy = captureBusy,
+                                                onSaveMetrics = model::saveDiagnosticMetrics,
+                                                onCapture = model::setFpsCapture, onMarkIncident = model::markIncident,
+                                                onCopy = {
+                                                    model.copyDiagnosticSummary { summary ->
+                                                        context.getSystemService(ClipboardManager::class.java)
+                                                            .setPrimaryClip(ClipData.newPlainText("Stari 诊断", summary))
+                                                    }
+                                                },
+                                                onExport = { model.diagnostics(share = false) },
+                                                onShare = { model.diagnostics(share = true) },
+                                                onOpenFeedback = ::openFeedback,
+                                                onObserveModule = model::observeSystemUiModule,
+                                                onReload = model::reloadMonitor,
+                                                onRestartSystemUi = requestSystemUiRestart,
+                                                onUseAutomaticFps = { model.change { clearFpsSource() } },
+                                                onRefresh = model::refresh, onRetry = model::retry,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        OperationSnackbarHost(
+            model.operationMessages,
+            bottomBarHeight = if (atMain && !useRail) bottomBarHeight else 0,
+            backdrop = snackbarBackdrop,
+            onVisibilityChanged = { showingSnackbar = it },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+    WindowDialog(
+        show = restartSystemUi,
+        title = "重启 SystemUI？",
+        onDismissRequest = { restartSystemUi = false },
+        confirmText = "重启",
+        onConfirm = {
+            restartSystemUi = false
+            model.restartSystemUi()
+        },
+    )
+
+}
+
+private enum class AppRoute(val title: String) : NavKey {
+    MAIN(""),
+    APPEARANCE("主题设置"), HOME_LAYOUT("首页布局"), DATA_SOURCES("数据来源与校准"),
+    BACKUP("备份与恢复"), DIAGNOSTICS("诊断信息"), PERMISSIONS("权限与设备"),
+    ABOUT("关于"),
+    LICENSES("开源许可"), PROJECT_LICENSE("项目许可证"), NOTICES("第三方许可全文"),
+}
+
+private class AnimatorScaleObserver(
+    private val update: () -> Unit,
+) : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+    override fun onChange(selfChange: Boolean) = update()
 }
 
 @Composable
@@ -360,95 +582,61 @@ internal fun Panel(title: String? = null, content: @Composable ColumnScope.() ->
 }
 
 @Composable
-private fun StariTheme(controller: ThemeController, playClick: () -> Unit, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalClickSound provides playClick) {
-        MiuixTheme(controller = controller, content = content)
+internal fun Hint(text: String) {
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        androidx.compose.material3.Text(text, style = MaterialTheme.typography.bodySmall, color = appSecondaryTextColor())
+    } else {
+        Text(text, fontSize = 13.sp, color = appSecondaryTextColor())
     }
 }
 
 @Composable
-internal fun Hint(text: String) { Text(text, fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurfaceContainerVariant) }
-
-@Composable
-private fun SetupPage(connection: ConnectionStatus, retry: () -> Unit, onPreviewChange: ((Boolean) -> Unit)?,
-    settings: (@Composable () -> Unit)?,
-    onRestartSystemUi: (() -> Unit)?, onOpenAbout: (() -> Unit)?) {
-    val playClick = LocalClickSound.current
-    LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (settings != null) item { settings() }
+private fun SetupPage(
+    connection: ConnectionStatus,
+    retry: () -> Unit,
+    onPreviewChange: ((Boolean) -> Unit)?,
+    onRestartSystemUi: (() -> Unit)?,
+    onOpenPermissions: (() -> Unit)?,
+    update: ReleaseUpdate?,
+    onError: (String) -> Unit,
+) {
+    val horizontalPadding = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) 16.dp else 20.dp
+    LazyColumn(
+        modifier = Modifier.appPageScroll(),
+        contentPadding = appListPadding(horizontalPadding, 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        overscrollEffect = appOverscrollEffect(),
+    ) {
+        if (onOpenPermissions != null) item {
+            Column {
+                ReleaseUpdateCard(update, onError)
+                PreferenceGroup { arrow("权限与设备", onClick = onOpenPermissions) }
+            }
+        }
         item {
-            Card(modifier = Modifier.fillMaxWidth()
-                .then(if (onRestartSystemUi == null) Modifier else Modifier.clickable(
-                    onClickLabel = "重启 SystemUI", role = Role.Button,
-                    onClick = { playClick(); onRestartSystemUi() }
-                )), insideMargin = PaddingValues(18.dp)) {
-                Text("等待连接", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(10.dp))
-                Text(connection.message)
-            }
-            Spacer(Modifier.height(12.dp))
             Panel {
-                Button(onClick = { playClick(); retry() }) { Text("重试") }
-                if (onPreviewChange != null) {
-                    SwitchPreference(title = "应用内预览", checked = false, onCheckedChange = onPreviewChange)
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text("Root 连接", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    Hint(connection.message)
                 }
-                if (onOpenAbout != null) TextButton(text = "关于", onClick = onOpenAbout)
+                Spacer(Modifier.height(12.dp))
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onRestartSystemUi != null) TextButton("重启 SystemUI", onRestartSystemUi)
+                    ConnectionActionButton("重试连接", retry, connecting = connection.connecting)
+                }
+            }
+        }
+        if (onPreviewChange != null) {
+            item {
+                PreferenceGroup {
+                    switch("应用内预览", checked = false, onCheckedChange = onPreviewChange)
+                }
             }
         }
     }
-}
-
-@Composable
-private fun DiagnosticsPage(state: MonitorState, connection: ConnectionStatus, now: Long, model: MonitorViewModel,
-    diagnosticBusy: Boolean, onCopy: () -> Unit, onExport: () -> Unit, onShare: () -> Unit) {
-    var diagnosticNow by remember { mutableLongStateOf(now) }
-    LaunchedEffect(Unit) {
-        while (isActive) {
-            diagnosticNow = SystemClock.elapsedRealtime()
-            delay(1000)
-        }
-    }
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item { Panel {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(text = if (diagnosticBusy) "收集中…" else "导出日志", enabled = !diagnosticBusy, onClick = onExport)
-                TextButton(text = "分享日志", enabled = !diagnosticBusy, onClick = onShare)
-            }
-            Spacer(Modifier.height(10.dp))
-            TextButton(text = "复制摘要", onClick = onCopy)
-        } }
-        item { Panel("连接与协议") {
-            Text(connection.message)
-            Hint("重试次数 ${connection.attempts} · 协议 ${state.snapshot?.protocolVersion ?: "尚未握手"}")
-            Hint("后端 ${state.snapshot?.backendVersion ?: "—"} · 配置修订 ${state.snapshot?.revision ?: "—"}")
-            Hint("会话 ${state.snapshot?.sessionId ?: "—"}")
-            Hint("采样序列 ${state.sequence} · 活跃客户端 ${state.snapshot?.activeClients ?: 0}")
-            TextButton(text = "刷新完整状态", enabled = connection.connected, onClick = model::refresh)
-        } }
-        item { Panel("SystemUI 宿主") {
-            val host = state.host
-            val recentHost = host != null && host.boottimeMs in (diagnosticNow - 30_000).coerceAtLeast(1)..diagnosticNow
-            Text(if (host?.attached == true && connection.connected && recentHost) "已附着" else "未确认附着或报告已过期")
-            Hint(host?.detail ?: "未收到显示状态。请启用模块、勾选系统界面作用域并重启手机。")
-            Hint("模式 ${host?.mode ?: "—"} · 版本 ${host?.version ?: "—"}")
-            Hint("报告时间 ${host?.boottimeMs?.takeIf { it in 1..diagnosticNow }?.let { "${(diagnosticNow - it) / 1000} 秒前" } ?: "未知"}")
-        } }
-        items(state.snapshot?.capabilitiesList ?: emptyList(), key = { it.metricId }) { capability ->
-            val sample = state.samples[capability.metricId]
-            Panel(Metrics.name(capability.metricId)) {
-                Text(if (capability.available) "数据源可用" else "当前设备不可用")
-                Hint(capability.source.ifBlank { "无来源" })
-                if (capability.detail.isNotBlank()) Hint(capability.detail)
-                Hint("样本 ${Metrics.quality(sample)} · ${Metrics.age(sample, diagnosticNow)?.let { "${it / 1000.0} 秒前" } ?: "尚无时间戳"}")
-                if (sample?.detail?.isNotBlank() == true) Hint(sample.detail)
-                if (sample?.metricId in listOf("cpu", "gpu")) Hint("占用率 ${sample?.hasUsage == true} · 频率 ${sample?.hasFrequency == true}")
-            }
-        }
-    }
-}
-
-internal fun tabIcon(index: Int): ImageVector = when (index) {
-    0 -> Icons.Rounded.Home
-    1 -> Icons.Rounded.Speed
-    else -> Icons.Rounded.Settings
 }

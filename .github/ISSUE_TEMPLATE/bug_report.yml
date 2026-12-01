@@ -1,0 +1,41 @@
+name: 问题反馈
+description: 报告使用中遇到的问题
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题描述
+      description: 实际发生了什么？你希望的结果是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 写下操作顺序，偶发问题可以描述当时的场景。
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: StariM RS 版本
+      description: 在「设置 → 关于」或 APK 文件名中查看。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与系统
+      placeholder: 设备型号 / Android 版本 / 系统版本
+    validations:
+      required: true
+  - type: input
+    id: frameworks
+    attributes:
+      label: Root 与 Xposed 框架
+      placeholder: 填写使用的框架及版本，未使用可留空。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 日志或截图
+      description: 可拖入附件或粘贴诊断摘要，日志可从「设置 → 诊断信息 → 保存日志」导出。

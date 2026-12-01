@@ -3,10 +3,9 @@ package io.stari.monitor.next.ui
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -18,18 +17,19 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
-internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.DisplayProfile?, dashboard: Boolean,
-    charging: Boolean): Map<String, Monitor.Sample> {
-    if (config == null || (profile == null && !dashboard)) return emptyMap()
-    val demands = remember(config.itemsList, profile, dashboard) {
-        val ids = profile?.let(DisplayProfiles::sampledItems).orEmpty()
-        val visible = if (dashboard) ids + DisplayProfiles.dashboardMetrics else ids
+internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.DisplayProfile?, dashboardMetrics: Set<String>,
+    charging: Boolean): State<Map<String, Monitor.Sample>>? {
+    if (config == null) return null
+    val homeMetrics = if (config.homeEnabled) dashboardMetrics else emptySet()
+    if (profile == null && homeMetrics.isEmpty()) return null
+    val demands = remember(config.itemsList, profile, homeMetrics) {
+        val visible = profile?.let(DisplayProfiles::sampledItems).orEmpty() + homeMetrics
         config.itemsList.filter { it.id in visible }.associate { it.id to it.intervalMs.toLong().coerceAtLeast(250L) }
     }
-    if (demands.isEmpty()) return emptyMap()
+    if (demands.isEmpty()) return null
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val power = config.powerMultiplier
-    var samples by remember(demands, power, charging) { mutableStateOf<Map<String, Monitor.Sample>>(emptyMap()) }
+    val samples = remember(demands, power, charging) { mutableStateOf<Map<String, Monitor.Sample>>(emptyMap()) }
     LaunchedEffect(demands, power, charging, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val latest = mutableMapOf<String, Monitor.Sample>()
@@ -41,7 +41,7 @@ internal fun previewSamples(config: Monitor.Configuration?, profile: Monitor.Dis
                     else previewSample(id, now, power, charging).also { latest[id] = it }
                     sample.boottimeMs + interval
                 }
-                samples = latest.toMap()
+                samples.value = latest.toMap()
                 delay((dueAt - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
             }
         }

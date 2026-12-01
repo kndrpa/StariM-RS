@@ -1,9 +1,9 @@
 package io.stari.monitor.next.data
 
 import android.content.Context
+import androidx.annotation.MainThread
 import io.stari.monitor.next.root.BackendChannel
 import io.stari.monitor.next.root.RootBackendManager
-import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.diagnostics.DiagnosticLog
 import io.stari.monitor.next.protocol.Monitor
 import java.io.DataInputStream
@@ -11,6 +11,8 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +34,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
-data class ConnectionStatus(val connected: Boolean = false, val message: String = "等待连接", val attempts: Int = 0)
+data class ConnectionStatus(
+    val connected: Boolean = false,
+    val message: String = "等待连接",
+    val attempts: Int = 0,
+    val connecting: Boolean = false,
+)
 
 class BackendException(val code: String, override val message: String) : IOException(message)
 
@@ -48,25 +55,37 @@ class DaemonClient(
     private val ids = AtomicLong(1)
     private val generation = AtomicLong(0)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<Monitor.Response>>()
-    @Volatile private var socket: BackendChannel? = null
+    private class Session(val channel: BackendChannel, val epoch: Long) {
+        val output = DataOutputStream(channel.outputStream)
+        @Volatile var ready = false
+    }
+    private val session = AtomicReference<Session?>()
     private var job: Job? = null
+    private var rootReset: Job? = null
 
+    @MainThread
     fun start() {
         if (job?.isActive == true) return
         val previous = job
+        val reset = rootReset
         val epoch = generation.incrementAndGet()
         job = scope.launch(Dispatchers.IO) {
+            reset?.join()
             previous?.join()
             var attempt = 0
             while (isActive) {
                 try {
-                    publish(epoch, ConnectionStatus(message = "正在连接后端", attempts = attempt))
+                    publish(epoch, ConnectionStatus(message = "正在连接后端", attempts = attempt, connecting = true))
                     session(epoch)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: RootBackendManager.AuthorizationDenied) {
+                    publish(epoch, ConnectionStatus(message = e.message.orEmpty(), attempts = attempt + 1))
+                    return@launch
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive() // A foreground stop intentionally closes the blocking reader.
                     DiagnosticLog.error("app-connection", "Connection attempt failed", e)
+                    if (connection.value.connected) attempt = 0
                     attempt++
                     val detail = e.message.orEmpty()
                     val message = when {
@@ -81,23 +100,30 @@ class DaemonClient(
         }
     }
 
+    @MainThread
     fun stop() {
+        stopConnection("应用在后台，已释放采样订阅")
+    }
+
+    @MainThread
+    private fun stopConnection(message: String, connecting: Boolean = false) {
         // Closing the socket also interrupts a blocking read; cancellation alone cannot do that.
         generation.incrementAndGet()
         job?.cancel()
-        runCatching { socket?.close() }
-        socket = null
-        failPending(IOException("应用已进入后台"))
-        _connection.value = ConnectionStatus(message = "应用在后台，已释放采样订阅")
+        val previous = session.getAndSet(null)
+        failPending(IOException(message))
+        _connection.value = ConnectionStatus(message = message, connecting = connecting)
+        if (previous != null) Dispatchers.IO.dispatch(EmptyCoroutineContext) { previous.channel.close() }
     }
 
+    @MainThread
     fun retry() {
-        stop()
-        val epoch = generation.get()
-        scope.launch(Dispatchers.IO) {
-            RootBackendManager.retry()
-            if (generation.get() == epoch) start()
+        if (connection.value.connecting) return
+        stopConnection("正在重新连接", connecting = true)
+        if (rootReset?.isActive != true) {
+            rootReset = scope.launch(Dispatchers.IO) { RootBackendManager.retry() }
         }
+        start()
     }
 
     private fun publish(epoch: Long, status: ConnectionStatus) {
@@ -107,23 +133,19 @@ class DaemonClient(
     }
 
     private suspend fun session(epoch: Long): Unit = coroutineScope {
-        val current = BackendChannel.open(context, true)
+        val current = Session(BackendChannel.open(context, true), epoch)
         val validated = CompletableDeferred<Unit>()
         var reader: Job? = null
         try {
             // If onStop raced the socket assignment, cancellation must prevent connect.
             currentCoroutineContext().ensureActive()
-            socket = current
+            session.set(current)
             currentCoroutineContext().ensureActive()
             reader = launch(Dispatchers.IO) {
-                val input = DataInputStream(current.inputStream)
+                val input = DataInputStream(current.channel.inputStream)
                 try {
                     while (isActive) {
-                        val size = input.readInt()
-                        if (size !in 1..MAX_FRAME) throw IOException("协议帧大小无效：$size")
-                        val bytes = ByteArray(size)
-                        input.readFully(bytes)
-                        val response = Monitor.Response.parseFrom(bytes)
+                        val response = ProtocolFrames.read(input)
                         if (validated.isCompleted) deliver(epoch, response)
                         if (response.id != 0L) pending.remove(response.id)?.complete(response)
                         // Finish processing the handshake before delivering subsequent frames.
@@ -133,19 +155,21 @@ class DaemonClient(
                     failPending(IOException("后端连接已关闭"))
                 }
             }
-            val hello = requestUnchecked(Monitor.Request.newBuilder().setHello(
-                Monitor.Hello.newBuilder().setProtocolVersion(1).setClientVersion(BuildConfig.VERSION_NAME).setClientName("app")
+            val hello = requestOn(current, Monitor.Request.newBuilder().setHello(
+                ProtocolFrames.hello
             ))
-            if (!hello.hasState() || hello.state.protocolVersion != 1) throw IOException("后端协议版本不兼容")
+            if (!hello.hasState()) throw IOException("后端未完成协议握手")
+            ProtocolFrames.requireCompatible(hello.state)
             deliver(epoch, hello)
             currentCoroutineContext().ensureActive()
+            current.ready = true
             publish(epoch, ConnectionStatus(connected = true, message = "已连接 Root 后端"))
             validated.complete(Unit)
             reader.join()
             throw IOException("后端连接已关闭")
         } finally {
-            if (socket === current) socket = null
-            runCatching { current.close() }
+            session.compareAndSet(current, null)
+            runCatching { current.channel.close() }
             reader?.cancelAndJoin()
             failPending(IOException("后端连接已关闭"))
         }
@@ -163,37 +187,32 @@ class DaemonClient(
     }
 
     suspend fun request(builder: Monitor.Request.Builder): Monitor.Response {
-        if (!connection.value.connected) throw IOException("后端尚未连接")
-        return requestUnchecked(builder)
+        val current = session.get()?.takeIf { it.ready && it.epoch == generation.get() }
+            ?: throw IOException("后端尚未连接")
+        return requestOn(current, builder)
     }
 
-    private suspend fun requestUnchecked(builder: Monitor.Request.Builder): Monitor.Response = withContext(Dispatchers.IO) {
+    private suspend fun requestOn(current: Session, builder: Monitor.Request.Builder): Monitor.Response = withContext(Dispatchers.IO) {
         val request = builder.setId(ids.getAndIncrement()).build()
         val completion = CompletableDeferred<Monitor.Response>()
-        val current = socket ?: throw IOException("后端尚未连接")
         // A coroutine timeout cannot interrupt a blocking native socket write by itself.
         val timeoutCloser = scope.launch(Dispatchers.IO) {
             delay(8_000)
-            if (!completion.isCompleted) runCatching { current.close() }
+            if (!completion.isCompleted) runCatching { current.channel.close() }
         }
         pending[request.id] = completion
         try {
             withTimeout(8_000) {
                 writes.withLock {
-                    if (socket !== current) throw IOException("后端连接已更换")
-                    val bytes = request.toByteArray()
-                    if (bytes.size > MAX_FRAME) throw IOException("配置超过 256 KiB 限制")
-                    val output = DataOutputStream(current.outputStream)
-                    output.writeInt(bytes.size)
-                    output.write(bytes)
-                    output.flush()
+                    if (session.get() !== current || current.epoch != generation.get()) throw IOException("后端连接已更换")
+                    ProtocolFrames.write(current.output, request)
                 }
                 completion.await().also {
                     if (it.hasError()) throw BackendException(it.error.code, it.error.message)
                 }
             }
         } catch (error: TimeoutCancellationException) {
-            runCatching { current.close() }
+            runCatching { current.channel.close() }
             throw IOException("后端请求超时，请检查模块状态", error)
         } finally {
             pending.remove(request.id)
@@ -206,5 +225,4 @@ class DaemonClient(
         pending.clear()
     }
 
-    companion object { const val MAX_FRAME = 262_144 }
 }

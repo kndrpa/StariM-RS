@@ -1,15 +1,12 @@
 package io.stari.monitor.next.ui
 
-import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,107 +15,90 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Copyright
+import androidx.compose.material.icons.rounded.Feedback
 import androidx.compose.material.icons.rounded.PersonOutline
-import androidx.compose.material3.Icon
+import androidx.compose.material.icons.rounded.Update
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-@Composable
-internal fun AboutPage(onOpenLicenses: () -> Unit) {
-    val colors = MiuixTheme.colorScheme
-    val uriHandler = LocalUriHandler.current
-    val context = LocalContext.current
-    LazyColumn(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Card(Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.fillMaxWidth().padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        Modifier.size(68.dp).background(colors.surfaceContainerHigh, RoundedCornerShape(17.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(painterResource(R.drawable.ic_launcher_mark), null, Modifier.size(56.dp),
-                            colorFilter = ColorFilter.tint(colors.onSurfaceContainerHigh))
-                    }
-                    Text(stringResource(R.string.app_name), Modifier.padding(top = 4.dp),
-                        color = colors.onSurface, fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
-                    Text("v${BuildConfig.VERSION_NAME}", color = colors.onSurfaceContainerVariant, fontSize = 15.sp)
-                    Text("团队 @Token至上", color = colors.onSurfaceContainerVariant, fontSize = 14.sp)
-                }
-            }
-        }
-        item {
-            AboutTile("GitHub", Icons.Rounded.Code, summary = "kndrpa/StariM-RS") {
-                try {
-                    uriHandler.openUri("https://github.com/kndrpa/StariM-RS")
-                } catch (_: IllegalArgumentException) {
-                    Toast.makeText(context, "无法打开 GitHub 链接", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        item {
-            AboutTile("酷安", Icons.Rounded.PersonOutline, summary = "纸梦Kndrpa") {
-                try {
-                    uriHandler.openUri("https://www.coolapk.com/u/33377402")
-                } catch (_: IllegalArgumentException) {
-                    Toast.makeText(context, "无法打开酷安链接", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        item { AboutTile("开源许可", Icons.Rounded.Copyright, onClick = onOpenLicenses) }
-    }
-}
+internal const val GITHUB_REPOSITORY_URL = "https://github.com/kndrpa/StariM-RS"
 
 @Composable
-internal fun AboutTile(title: String, icon: ImageVector, summary: String? = null, onClick: (() -> Unit)? = null) {
-    val colors = MiuixTheme.colorScheme
-    val playClick = LocalClickSound.current
-    val action = if (onClick == null) Modifier else Modifier.clickable(role = Role.Button) { playClick(); onClick() }
-    Card(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().then(action).defaultMinSize(minHeight = 60.dp)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Icon(icon, null, Modifier.size(23.dp), tint = colors.onSurfaceContainerVariant)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(title, fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                if (summary != null) Hint(summary)
+internal fun AboutPage(model: MonitorViewModel, onOpenFeedback: () -> Unit, onOpenLicenses: () -> Unit) {
+    val uriHandler = LocalUriHandler.current
+    val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
+    val checkingUpdate by model.checkingUpdate.collectAsStateWithLifecycle()
+    val update by model.manualUpdate.collectAsStateWithLifecycle()
+    LazyColumn(
+        modifier = Modifier.appPageScroll(),
+        contentPadding = preferenceListPadding(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        overscrollEffect = appOverscrollEffect(),
+    ) {
+        item {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = if (material) 36.dp else 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    Modifier.size(80.dp).background(Color.White, RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(painterResource(R.drawable.ic_launcher_mark), null, Modifier.size(62.dp))
+                }
+                Text(stringResource(R.string.app_name), Modifier.padding(top = 6.dp),
+                    fontSize = if (material) MaterialTheme.typography.headlineMedium.fontSize else 26.sp,
+                    fontWeight = if (material) FontWeight.Medium else FontWeight.SemiBold)
+                Text("v${BuildConfig.VERSION_NAME}", color = appSecondaryTextColor(), fontSize = 15.sp)
+                Text("团队 @Token至上", color = appSecondaryTextColor(), fontSize = 14.sp)
             }
-            if (onClick != null) Icon(Icons.Rounded.ChevronRight, null, Modifier.size(20.dp),
-                tint = colors.onSurfaceContainerVariant)
+        }
+        item {
+            PreferenceGroup {
+                arrow("检查更新", summary = if (checkingUpdate) "正在检查…" else "查看 GitHub 上的新版本",
+                    icon = Icons.Rounded.Update, enabled = !checkingUpdate) { model.checkForUpdate(manual = true) }
+                arrow("GitHub 仓库", summary = "kndrpa/StariM-RS", icon = Icons.Rounded.Code) {
+                    try {
+                        uriHandler.openUri(GITHUB_REPOSITORY_URL)
+                    } catch (_: IllegalArgumentException) {
+                        model.showError("无法打开 GitHub 链接")
+                    }
+                }
+                arrow("GitHub 反馈", summary = "报告问题或提交建议", icon = Icons.Rounded.Feedback, onClick = onOpenFeedback)
+                arrow("酷安", summary = "纸梦Kndrpa", icon = Icons.Rounded.PersonOutline) {
+                    try {
+                        uriHandler.openUri("https://www.coolapk.com/u/33377402")
+                    } catch (_: IllegalArgumentException) {
+                        model.showError("无法打开酷安链接")
+                    }
+                }
+                arrow("开源许可", icon = Icons.Rounded.Copyright, onClick = onOpenLicenses)
+            }
         }
     }
+    ReleaseUpdateDialog(update, model::dismissManualUpdate, model::showError)
 }
 
 private const val NOTICES_FILE = "licenses/THIRD_PARTY_NOTICES.txt"
@@ -146,13 +126,23 @@ internal fun LicenseListPage(onOpenProjectLicense: () -> Unit, onOpenNotices: ()
             }
         }
     }
-    LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { AboutTile("项目许可证", Icons.Rounded.Copyright, "GPL-3.0-only", onOpenProjectLicense) }
-        item { AboutTile("第三方许可全文与版权声明", Icons.Rounded.Copyright, onClick = onOpenNotices) }
+    LazyColumn(
+        modifier = Modifier.appPageScroll(), contentPadding = preferenceListPadding(),
+        verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = appOverscrollEffect(),
+    ) {
+        item {
+            PreferenceGroup {
+                arrow("项目许可证", summary = "GPL-3.0-only", icon = Icons.Rounded.Copyright,
+                    onClick = onOpenProjectLicense)
+                arrow("KernelSU Style UI Kit", summary = "chenaizhang · GPL-3.0",
+                    icon = Icons.Rounded.Code, onClick = onOpenNotices)
+                arrow("第三方许可全文与版权声明", icon = Icons.AutoMirrored.Rounded.Article, onClick = onOpenNotices)
+            }
+        }
         if (libraries.isNotEmpty()) {
             item {
-                Text("第三方库", Modifier.padding(start = 4.dp, top = 8.dp),
-                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("第三方库", Modifier.padding(start = 16.dp, top = 8.dp), fontSize = 13.sp,
+                    color = appSecondaryTextColor())
             }
         }
         items(libraries) { library -> LibraryLicenseTile(library) }
@@ -161,16 +151,17 @@ internal fun LicenseListPage(onOpenProjectLicense: () -> Unit, onOpenNotices: ()
 
 @Composable
 private fun LibraryLicenseTile(library: LibraryLicense) {
-    val colors = MiuixTheme.colorScheme
+    val chipColor = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.surfaceContainerHighest
+        else MiuixTheme.colorScheme.surfaceContainerHighest
     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(library.name, Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                Text(library.version, color = colors.onSurfaceContainerVariant, fontSize = 13.sp)
+                Text(library.version, color = appSecondaryTextColor(), fontSize = 13.sp)
             }
             library.owner?.let { Hint(it) }
-            Text(library.license, Modifier.background(colors.surfaceContainerHigh, RoundedCornerShape(6.dp))
-                .padding(horizontal = 7.dp, vertical = 3.dp), color = colors.onSurfaceContainerHigh, fontSize = 12.sp)
+            Text(library.license, Modifier.background(chipColor, RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 3.dp), fontSize = 12.sp)
         }
     }
 }
@@ -191,8 +182,13 @@ internal fun LicenseTextPage(thirdParty: Boolean) {
         }
     }
     SelectionContainer {
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(sections) { Text(it, fontSize = 13.sp) }
+        LazyColumn(
+            modifier = Modifier.appPageScroll(),
+            contentPadding = appListPadding(16.dp, 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            overscrollEffect = appOverscrollEffect(),
+        ) {
+            items(sections) { Text(it, fontSize = 13.sp, lineHeight = 20.sp) }
         }
     }
 }

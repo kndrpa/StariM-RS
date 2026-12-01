@@ -1,15 +1,12 @@
 package io.stari.monitor.next.ui
 
 import android.content.res.Configuration
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +19,9 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,18 +32,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,9 +53,8 @@ import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -66,14 +67,15 @@ internal fun DisplayPage(
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     var section by rememberSaveable { mutableStateOf<String?>(null) }
     val profile = DisplayProfiles.stored(config, landscape)
-    val sorted = profile.itemsList.sortedBy { it.order }
-    val savedOrder by rememberUpdatedState(sorted.map { it.id })
-    val layouts = sorted.associateBy { it.id }
+    val sorted = remember(profile.itemsList) { profile.itemsList.sortedBy { it.order } }
+    val savedOrder by rememberUpdatedState(remember(sorted) { sorted.map { it.id } })
+    val layouts = remember(sorted) { sorted.associateBy { it.id } }
     val list = rememberLazyListState()
     val density = LocalDensity.current
     val edge = with(density) { 56.dp.toPx() }
-    val gripTop = with(density) { 5.dp.roundToPx().toFloat() }
+    val shape = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.shapes.large else RoundedCornerShape(16.dp)
     val haptic = LocalHapticFeedback.current
+    val lockPageSwipe = LocalPageSwipeLock.current
     val reorder = remember(list, landscape, edge) { MetricReorder(list, edge) }
     val dragging = reorder.draggedId
     val saveOrder by rememberUpdatedState<(List<String>, () -> Unit) -> Unit> { ids, settled ->
@@ -81,16 +83,16 @@ internal fun DisplayPage(
     }
     LaunchedEffect(reorder, connected, dragging) {
         if (!connected) reorder.cancel()
-        else if (dragging != null) reorder.scrollWhileDragging()
+        else if (dragging != null) reorder.trackDrag()
     }
-    val configuredItems = config.itemsList.associateBy { it.id }
+    val configuredItems = remember(config.itemsList) { config.itemsList.associateBy { it.id } }
     val rowCount = remember(config, profile) {
         listOf(false, true).maxOf { charging ->
             DisplayProfiles.displayRows(config, DisplayProfiles.resolveCharging(config, profile, charging)).size
         }.coerceAtLeast(1)
     }
 
-    Column {
+    Column(Modifier.padding(LocalAppPagePadding.current)) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             ModeSelector(listOf("横屏", "竖屏"), if (landscape) 0 else 1, Modifier.weight(1f)) {
@@ -115,8 +117,9 @@ internal fun DisplayPage(
                 list.requestScrollToItem(0)
             }
         }
-        LazyColumn(state = list, modifier = Modifier.weight(1f), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(state = list, modifier = Modifier.weight(1f).appPageScroll(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = LocalAppBottomPadding.current + 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = appOverscrollEffect()) {
             if (section == "layout") item("layout-settings") { Panel() {
                 Choice("显示位置", listOf("悬浮窗", "状态栏"), if (config.displayMode == "status_bar") 1 else 0, connected) {
                     model.change { setDisplayMode(if (it == 0) "overlay" else "status_bar") }
@@ -160,19 +163,16 @@ internal fun DisplayPage(
                 }
             }
             if (section == "style") item("display-style") { Panel() {
-                SwitchPreference(title = "竖屏显示", checked = config.showPortrait, enabled = connected,
+                DisplaySwitch(title = "竖屏显示", checked = config.showPortrait, enabled = connected,
                     onCheckedChange = { model.change { setShowPortrait(it) } })
-                SwitchPreference(title = "横屏显示", checked = config.showLandscape, enabled = connected,
+                DisplaySwitch(title = "横屏显示", checked = config.showLandscape, enabled = connected,
                     onCheckedChange = { model.change { setShowLandscape(it) } })
-                SwitchPreference(title = "息屏显示", checked = config.showScreenOff, enabled = connected,
+                DisplaySwitch(title = "息屏显示", checked = config.showScreenOff, enabled = connected,
                     onCheckedChange = { model.change { setShowScreenOff(it) } })
-                SwitchPreference(title = "跟随系统颜色", checked = config.autoTint, enabled = connected,
-                    onCheckedChange = { model.change { setAutoTint(it) } })
-                if (!config.autoTint) DraftField("文字颜色 ARGB", "%08X".format(config.textColor), connected,
-                    valid = { it.matches(Regex("[0-9a-fA-F]{8}")) }, summary = "8 位十六进制") {
-                    model.change { setTextColor(it.toLong(16).toInt()) }
+                MonitorTextColorPreference(config, connected) { colors ->
+                    model.change { setTextColors(colors) }
                 }
-                SwitchPreference(title = "粗体文字", checked = config.bold, enabled = connected,
+                DisplaySwitch(title = "粗体文字", checked = config.bold, enabled = connected,
                     onCheckedChange = { model.change { setBold(it) } })
             } }
             item("items-heading") { Text("显示项目", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp)) }
@@ -182,19 +182,25 @@ internal fun DisplayPage(
                 val layout = layouts[id] ?: return@itemsIndexed
                 val active = dragging == id
                 val movable = connected && !reorder.saving
-                val handle = if (movable) with(reorder) {
-                    Modifier.dragHandle(id, { savedOrder }, gripTop, haptic, { expanded = null }) { ids, settled ->
-                        saveOrder(ids, settled)
-                    }
-                } else Modifier
                 val actions = if (movable && dragging == null) buildList {
                     if (index > 0) add(CustomAccessibilityAction("上移") { reorder.moveAccessible(savedOrder, id, -1, saveOrder) })
                     if (index < ordered.lastIndex) add(CustomAccessibilityAction("下移") { reorder.moveAccessible(savedOrder, id, 1, saveOrder) })
                 } else emptyList()
-                val card = if (active) Modifier.zIndex(1f).graphicsLayer { translationY = reorder.translation(id) }
-                    .shadow(8.dp, RoundedCornerShape(16.dp))
+                val card = if (active) Modifier.zIndex(1f).graphicsLayer {
+                    translationY = reorder.translation(id)
+                    shadowElevation = 8.dp.toPx()
+                    this.shape = shape
+                    clip = true
+                }
                 else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                ItemCard(item, layout, connected && dragging == null, expanded == item.id, card, handle, movable, active, actions,
+                ItemCard(item, layout, connected && dragging == null, expanded == item.id, card, movable, active, actions,
+                    dragHandle = { modifier, gripOffset ->
+                        if (movable) with(reorder) {
+                            modifier.lockPageSwipe(lockPageSwipe).dragHandle(
+                                id, { savedOrder }, gripOffset, haptic, { expanded = null },
+                            ) { ids, settled -> saveOrder(ids, settled) }
+                        } else modifier
+                    },
                     onToggle = { expanded = if (expanded == item.id) null else item.id },
                     onEnabled = { enabled -> model.changeProfileItem(landscape, item.id) { setEnabled(enabled) } },
                     editor = {
@@ -219,45 +225,110 @@ private fun ProfileSlider(model: MonitorViewModel, landscape: Boolean, title: St
 @Composable
 private fun SettingsGroupButton(title: String, expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val playClick = LocalClickSound.current
-    Row(modifier.clip(RoundedCornerShape(12.dp))
-        .background(MiuixTheme.colorScheme.onSurfaceContainerVariant.copy(alpha = .06f))
-        .clickable(role = Role.Button) { playClick(); onClick() }.heightIn(min = 44.dp).padding(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(title, modifier = Modifier.weight(1f), fontSize = 14.sp)
-        Icon(if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-            contentDescription = null, modifier = Modifier.size(18.dp), tint = MiuixTheme.colorScheme.onSurfaceContainerVariant)
+    Button(
+        onClick = { playClick(); onClick() },
+        modifier = modifier.semantics { stateDescription = if (expanded) "已展开" else "已折叠" },
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, fontSize = 14.sp)
+            Icon(
+                if (expanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = displaySecondaryColor(),
+            )
+        }
     }
 }
 
 @Composable
 private fun ItemCard(item: Monitor.Item, layout: Monitor.ItemLayout, connected: Boolean, expanded: Boolean,
-    modifier: Modifier, handle: Modifier, movable: Boolean, dragging: Boolean,
-    actions: List<CustomAccessibilityAction>, onToggle: () -> Unit,
+    modifier: Modifier, movable: Boolean, dragging: Boolean, actions: List<CustomAccessibilityAction>,
+    dragHandle: (Modifier, () -> Float) -> Modifier, onToggle: () -> Unit,
     onEnabled: (Boolean) -> Unit, editor: @Composable () -> Unit) {
     val playClick = LocalClickSound.current
-    Card(modifier = modifier.fillMaxWidth(), insideMargin = PaddingValues(start = 14.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(enabled = connected) { playClick(); onEnabled(!layout.enabled) }
-                .padding(vertical = 8.dp)) {
-                Text(Metrics.name(item.id), fontSize = 16.sp, fontWeight = FontWeight.Medium)
-            }
-            Switch(checked = layout.enabled, onCheckedChange = { playClick(); onEnabled(it) }, enabled = connected)
-            IconButton(onClick = { playClick(); onToggle() }, enabled = connected, modifier = Modifier.size(48.dp)) {
-                Icon(painter = painterResource(io.stari.monitor.next.R.drawable.ic_settings_24),
-                    contentDescription = if (expanded) "收起设置" else "编辑设置",
-                    tint = MiuixTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-            }
-            val name = Metrics.name(item.id)
-            Box(Modifier.size(48.dp).semantics {
-                contentDescription = "拖动${name}排序"
-                customActions = actions
-            }.then(handle), contentAlignment = Alignment.Center) {
-                val colors = MiuixTheme.colorScheme
-                Icon(Icons.Rounded.DragIndicator, contentDescription = null, modifier = Modifier.size(22.dp),
-                    tint = if (dragging) colors.primary else colors.onSurfaceContainerVariant.copy(alpha = if (movable) 1f else .4f))
+    val name = Metrics.name(item.id)
+    val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
+    val change: (Boolean) -> Unit = { playClick(); onEnabled(it) }
+    val grip = remember { ReorderGrip() }
+    val label = @Composable {
+        Text(
+            name,
+            modifier = Modifier.fillMaxWidth().padding(start = 6.dp, top = 8.dp, bottom = 8.dp),
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+    val controls = @Composable {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(layout.enabled, change, connected, name)
+            MetricSettingsButton(expanded, connected) { playClick(); onToggle() }
+            Box(
+                dragHandle(
+                    Modifier.size(48.dp).onGloballyPositioned { grip.handle = it }.semantics {
+                        contentDescription = "拖动${name}排序"
+                        customActions = actions
+                    },
+                    grip::topInRow,
+                ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.DragIndicator, contentDescription = null, modifier = Modifier.size(22.dp),
+                    tint = if (dragging) displayPrimaryColor() else displaySecondaryColor().copy(alpha = if (movable) 1f else .4f),
+                )
             }
         }
-        if (expanded) editor()
+    }
+    Card(modifier = modifier.fillMaxWidth().onGloballyPositioned { grip.row = it }) {
+        if (material) {
+            ListItem(
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                trailingContent = controls,
+                content = label,
+            )
+        } else {
+            BasicComponent(
+                insideMargin = PaddingValues(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                endActions = { controls() },
+            ) { label() }
+        }
+        if (expanded) Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) { editor() }
+    }
+}
+
+@Composable
+private fun DisplaySwitch(title: String, checked: Boolean, enabled: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    SwitchPreference(title, checked, enabled = enabled, toggleOnRow = false, onCheckedChange = onCheckedChange)
+}
+
+private class ReorderGrip {
+    var row: LayoutCoordinates? = null
+    var handle: LayoutCoordinates? = null
+
+    fun topInRow(): Float {
+        val row = row ?: return 0f
+        val handle = handle ?: return 0f
+        if (!row.isAttached || !handle.isAttached) return 0f
+        return handle.positionInRoot().y - row.positionInRoot().y
+    }
+}
+
+@Composable
+private fun MetricSettingsButton(expanded: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val modifier = Modifier.size(48.dp)
+    val icon = @Composable {
+        Icon(
+            painter = painterResource(io.stari.monitor.next.R.drawable.ic_settings_24),
+            contentDescription = if (expanded) "收起设置" else "编辑设置",
+            tint = if (enabled) displayPrimaryColor() else displaySecondaryColor().copy(alpha = .4f),
+            modifier = Modifier.size(22.dp),
+        )
+    }
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        IconButton(onClick = onClick, modifier = modifier, enabled = enabled, content = icon)
+    } else {
+        MiuixIconButton(onClick = onClick, modifier = modifier, enabled = enabled, cornerRadius = 24.dp, content = icon)
     }
 }
 
@@ -266,9 +337,9 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
     connected: Boolean, model: MonitorViewModel, landscape: Boolean,
     onReset: () -> Unit,
     updateLayout: (Monitor.ItemLayout.Builder.() -> Unit) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         EditorGroup("项目设置")
-        SwitchPreference(title = "仅充电时显示", checked = layout.chargingOnly, enabled = connected,
+        DisplaySwitch(title = "仅充电时显示", checked = layout.chargingOnly, enabled = connected,
             onCheckedChange = { only -> updateLayout {
                 setChargingOnly(only)
                 if (!only) clearChargingReplaces()
@@ -287,24 +358,31 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
             summary = "留空隐藏", invalidMessage = "最多 24 个可见字符") {
             model.changeItem(item.id) { setLabel(it) }
         }
+        FloatField("标签字号（sp）", item.labelSp, connected, 5f, 32f) { model.changeItem(item.id) { setLabelSp(it) } }
+        val valueSizeTitle = when (item.id) {
+            "time" -> "时间字号（sp）"
+            "date" -> "日期字号（sp）"
+            else -> "数值字号（sp）"
+        }
+        FloatField(valueSizeTitle, item.valueSp, connected, 5f, 32f) { model.changeItem(item.id) { setValueSp(it) } }
         if (item.id == "time") {
             EditorGroup("时间格式")
-            SwitchPreference(title = "24 小时制", checked = config.clock24H,
+            DisplaySwitch(title = "24 小时制", checked = config.clock24H,
                 enabled = connected, onCheckedChange = { model.change { setClock24H(it) } })
-            SwitchPreference(title = "显示秒", checked = config.clockSeconds,
+            DisplaySwitch(title = "显示秒", checked = config.clockSeconds,
                 enabled = connected, onCheckedChange = { model.change { setClockSeconds(it) } })
         } else if (item.id == "date") {
             EditorGroup("日期格式")
-            SwitchPreference(title = "显示年份", checked = config.dateYear,
+            DisplaySwitch(title = "显示年份", checked = config.dateYear,
                 enabled = connected, onCheckedChange = { model.change { setDateYear(it) } })
-            SwitchPreference(title = "显示月份", checked = config.dateMonth,
+            DisplaySwitch(title = "显示月份", checked = config.dateMonth,
                 enabled = connected, onCheckedChange = { model.change { setDateMonth(it) } })
-            SwitchPreference(title = "显示日期", checked = config.dateDay,
+            DisplaySwitch(title = "显示日期", checked = config.dateDay,
                 enabled = connected, onCheckedChange = { model.change { setDateDay(it) } })
         } else {
-            FloatField("标签字号（sp）", item.labelSp, connected, 5f, 32f) { model.changeItem(item.id) { setLabelSp(it) } }
-            FloatField("数值字号（sp）", item.valueSp, connected, 5f, 32f) { model.changeItem(item.id) { setValueSp(it) } }
-            IntField("刷新周期（ms）", item.intervalMs, connected, 250..60000) { model.changeItem(item.id) { setIntervalMs(it) } }
+            IntField("刷新周期（ms）", item.intervalMs, connected, RefreshIntervalRange) {
+                model.changeItem(item.id) { setIntervalMs(it) }
+            }
             val decimals = listOf("整数", "1 位小数", "2 位小数", "智能 · 完整", "智能 · 适中", "智能 · 简短")
             Choice("小数显示", if (item.id == "fps") decimals + "低于 100 时保留 1 位" else decimals, item.decimals, connected) {
                 model.changeItem(item.id) { setDecimals(it) }
@@ -314,34 +392,71 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
                 "battery_current" -> listOf("A", "mA")
                 "battery_temperature", "cpu_temperature" -> listOf("°C", "C")
                 "network" -> listOf("auto", "B/s", "KB/s", "MB/s")
-                else -> listOf(item.unit)
+                else -> emptyList()
             }
-            Choice("单位", units, units.indexOf(item.unit).coerceAtLeast(0), connected) { index ->
-                model.changeItem(item.id) { setUnit(units[index]) }
+            if (units.isNotEmpty()) {
+                val labels = units.map { if (it == "auto") "自动" else it }
+                Choice("计量单位", labels, units.indexOf(item.unit).coerceAtLeast(0), connected) { index ->
+                    model.changeItem(item.id) {
+                        val nextUnit = units[index]
+                        if (unit != nextUnit && (id == "battery_voltage" || id == "battery_current") && unitSuffix.isNotEmpty()) {
+                            clearUnitSuffix()
+                        }
+                        setUnit(nextUnit)
+                    }
+                }
+            }
+            val defaultSuffix = when (item.id) {
+                "network" -> "/s"
+                "fps" -> ""
+                else -> item.unit
+            }
+            val suffixHint = when (item.id) {
+                "network" -> "留空可去掉 /s，保留 B、KB 或 MB"
+                else -> "留空隐藏单位"
+            }
+            val suffixTitle = when (item.id) {
+                "network" -> "网速后缀"
+                "cpu", "gpu" -> "占用率单位"
+                else -> "显示单位"
+            }
+            UnitSuffixField(suffixTitle, MetricFormat.suffix(item, defaultSuffix), suffixHint, connected) { suffix ->
+                model.changeItem(item.id) {
+                    if (suffix == defaultSuffix) clearUnitSuffix() else setUnitSuffix(suffix)
+                }
             }
         }
         EditorGroup("独立位置")
-        ProfileSlider(model, landscape, "水平偏移（dp）", DisplayProfiles.offsetX(layout).toFloat(), connected, -100f, 100f) { value ->
-            DisplayProfiles.editItem(this, item.id) { DisplayProfiles.setOffsetX(this, value.roundToInt()) }
+        ProfileSlider(model, landscape, "水平偏移（dp）", layout.offsetXDp.toFloat(), connected, -100f, 100f) { value ->
+            DisplayProfiles.editItem(this, item.id) { setOffsetXDp(value.roundToInt()) }
         }
-        ProfileSlider(model, landscape, "垂直偏移（dp）", DisplayProfiles.offsetY(layout).toFloat(), connected, -100f, 100f) { value ->
-            DisplayProfiles.editItem(this, item.id) { DisplayProfiles.setOffsetY(this, value.roundToInt()) }
+        ProfileSlider(model, landscape, "垂直偏移（dp）", layout.offsetYDp.toFloat(), connected, -100f, 100f) { value ->
+            DisplayProfiles.editItem(this, item.id) { setOffsetYDp(value.roundToInt()) }
         }
         if (item.id == "cpu" || item.id == "gpu") {
             EditorGroup("显示方式")
             val cpu = item.id == "cpu"
-            SwitchPreference(title = "彩色柱状图", checked = if (cpu) config.cpuBarColored else config.gpuBarColored,
+            DisplaySwitch(title = "彩色柱状图", checked = if (cpu) config.cpuBarColored else config.gpuBarColored,
                 enabled = connected, onCheckedChange = { colored ->
                     model.change { if (cpu) setCpuBarColored(colored) else setGpuBarColored(colored) }
                 })
-            SwitchPreference(title = "占用柱状图", checked = layout.showBar, enabled = connected,
+            DisplaySwitch(title = "占用柱状图", checked = layout.showBar, enabled = connected,
                 onCheckedChange = { updateLayout { setShowBar(it) } })
-            SwitchPreference(title = "显示占用率", checked = layout.showUsage, enabled = connected,
+            DisplaySwitch(title = "显示占用率", checked = layout.showUsage, enabled = connected,
                 onCheckedChange = { updateLayout { setShowUsage(it) } })
-            SwitchPreference(title = "显示频率", checked = layout.showFrequency, enabled = connected,
+            DisplaySwitch(title = "显示频率", checked = layout.showFrequency, enabled = connected,
                 onCheckedChange = { updateLayout { setShowFrequency(it) } })
-            if (layout.showFrequency) SwitchPreference(title = "显示 MHz", checked = layout.showFrequencyUnit, enabled = connected,
-                onCheckedChange = { updateLayout { setShowFrequencyUnit(it) } })
+            if (layout.showFrequency) {
+                DisplaySwitch(title = "显示频率单位", checked = layout.showFrequencyUnit, enabled = connected,
+                    onCheckedChange = { updateLayout { setShowFrequencyUnit(it) } })
+                if (layout.showFrequencyUnit) {
+                    UnitSuffixField("频率单位", MetricFormat.frequencySuffix(item), "默认 MHz，留空隐藏", connected) { suffix ->
+                        model.changeItem(item.id) {
+                            if (suffix == "MHz") clearFrequencyUnitSuffix() else setFrequencyUnitSuffix(suffix)
+                        }
+                    }
+                }
+            }
             ProfileSlider(model, landscape, "柱状图 ↔ 占用率间距（dp）", layout.barUsageGapDp, connected, -20f, 40f, decimals = 1) { value ->
                 DisplayProfiles.editItem(this, item.id) { setBarUsageGapDp(value) }
             }
@@ -354,7 +469,22 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
 }
 
 @Composable
+private fun UnitSuffixField(title: String, value: String, summary: String, enabled: Boolean, apply: (String) -> Unit) {
+    DraftField(title, value, enabled, summary = summary,
+        valid = { it.codePointCount(0, it.length) <= 12 && !it.any(Char::isISOControl) },
+        invalidMessage = "最多 12 个可见字符", onApply = apply)
+}
+
+@Composable
 private fun EditorGroup(title: String) {
     Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-        color = MiuixTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
+        color = displayPrimaryColor(), modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
 }
+
+@Composable
+private fun displayPrimaryColor() =
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.primary else MiuixTheme.colorScheme.primary
+
+@Composable
+private fun displaySecondaryColor() =
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.onSurfaceVariant else MiuixTheme.colorScheme.onSurfaceVariantSummary

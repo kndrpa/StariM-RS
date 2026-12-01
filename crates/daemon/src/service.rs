@@ -1,30 +1,52 @@
-use crate::{frame, platform, storage::Store};
+use crate::{
+    fps_capture::Capture,
+    frame, platform,
+    storage::Store,
+    timeline::{self, Timeline},
+};
+use serde_json::json;
 use stari_protocol::wire::{self as w, request, response};
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, mpsc, watch},
 };
 
 type Shared = Arc<Mutex<Service>>;
 struct User {
     revision: u64,
     config: w::Configuration,
+    config_checkpoint: Option<w::Configuration>,
+    config_notice: String,
     samples: BTreeMap<String, w::Sample>,
     host: Option<(u64, Instant, w::HostReport)>,
+    foreground_generation: u64,
     layout_preview: Option<(u64, w::LayoutPreview)>,
-    next: HashMap<String, Instant>,
+    last_sampled: HashMap<String, Instant>,
     fps_requested: bool,
+    layer_fps: Option<(Foreground, w::Sample)>,
+    capture: Capture,
+    capture_change: Arc<Mutex<()>>,
+    capture_layer_fps: Option<(u64, Foreground, w::Sample)>,
+    timeline: TimelineState,
+}
+#[derive(Default)]
+struct TimelineState {
+    next_summary: u64,
+    frequent_summaries_until: u64,
+    next_detail: u64,
+    quality: HashMap<String, (String, i32, u64)>,
+    diagnostic_samples: BTreeMap<String, w::Sample>,
 }
 struct Peer {
     user: u32,
     system_ui: bool,
     demands: Vec<w::Demand>,
+    observe_samples: bool,
     lease: Instant,
     out: mpsc::Sender<w::Response>,
     telemetry: watch::Sender<Option<w::Telemetry>>,
@@ -36,31 +58,33 @@ pub struct Service {
     peers: HashMap<u64, Peer>,
     capabilities: Vec<w::Capability>,
     session: String,
-    start: Instant,
     serial: u64,
     sequence: u64,
-    device: String,
+    sampler_wakeup: watch::Sender<()>,
     // Serialize persistence/CAS; sampling and readers do not acquire this gate.
     commit: Arc<Mutex<()>>,
+    timeline: Timeline,
 }
 impl Service {
     pub fn new(store: Store, capabilities: Vec<w::Capability>) -> Self {
+        let timeline = Timeline::new(store.0.clone());
         Self {
             store,
             users: HashMap::new(),
             peers: HashMap::new(),
             capabilities,
             session: platform::session(),
-            start: Instant::now(),
             serial: 0,
             sequence: 0,
-            device: platform::device(),
+            sampler_wakeup: watch::channel(()).0,
             commit: Arc::new(Mutex::new(())),
+            timeline,
         }
     }
     fn state(&self, user: u32, id: u64) -> w::Response {
         let u = &self.users[&user];
         let now = platform::boottime_ms();
+        let fps_capture_active = u.capture.active(now);
         let samples = u
             .samples
             .values()
@@ -71,13 +95,8 @@ impl Service {
                     .items
                     .iter()
                     .find(|i| i.id == s.metric_id)
-                    .map_or(1000, |i| i.interval_ms);
-                let expiry = if s.metric_id == "fps" {
-                    3000
-                } else {
-                    u64::from(period).max(1000) * 3
-                };
-                if now.saturating_sub(s.boottime_ms) > expiry {
+                    .map_or(stari_core::DEFAULT_INTERVAL_MS, |i| i.interval_ms);
+                if s.quality == w::Quality::Valid as i32 && sample_expired(&s, period, now) {
                     s.quality = w::Quality::Stale as i32;
                 }
                 s
@@ -89,19 +108,32 @@ impl Service {
                 h.attached = false;
                 h.detail = "SystemUI report expired".into();
             }
+            if u.capture.generation(now).is_none() {
+                h.capture_task_fps = None;
+                h.capture_screen_fps = None;
+                h.capture_display_fps = None;
+            }
             h
         });
         let mut capabilities = self.capabilities.clone();
-        if let Some(fps) =
-            host_fps(u, now).filter(|sample| sample.quality == w::Quality::Valid as i32)
-            && let Some(capability) = capabilities.iter_mut().find(|c| c.metric_id == "fps")
-        {
-            capability.available = matches!(
-                w::Quality::try_from(fps.quality),
-                Ok(w::Quality::Valid | w::Quality::WarmingUp | w::Quality::Stale)
+        if let Some(capability) = capabilities.iter_mut().find(|c| c.metric_id == "fps") {
+            let fps = u.samples.get("fps");
+            let period = fps_interval_ms(u);
+            capability.available = fps.is_some_and(|sample| {
+                sample.quality == w::Quality::Valid as i32 && !sample_expired(sample, period, now)
+            });
+            capability.source = fps.filter(|s| !s.source.is_empty()).map_or_else(
+                || {
+                    if u.config.fps_source.is_empty() {
+                        "auto".into()
+                    } else {
+                        u.config.fps_source.clone()
+                    }
+                },
+                |s| s.source.clone(),
             );
-            capability.source = fps.source;
-            capability.detail = fps.detail;
+            capability.detail =
+                fps.map_or_else(|| "No active FPS sample".into(), |s| s.detail.clone());
         }
         reply(
             id,
@@ -113,11 +145,14 @@ impl Service {
                 config: Some(u.config.clone()),
                 samples,
                 capabilities,
-                active_clients: self.peers.values().filter(|p| p.user == user).count() as u32,
-                uptime_ms: self.start.elapsed().as_millis() as u64,
-                device: self.device.clone(),
                 host_report,
                 host_fps_requested: self.fps_requested(user),
+                fps_capture_active,
+                config_notice: u.config_notice.clone(),
+                config_checkpoint_available: u.config_checkpoint.is_some(),
+                fps_capture_deadline_boottime_ms: u.capture.deadline(now),
+                detailed_capture: fps_capture_active && u.capture.is_detailed(),
+                capture_content: u.capture.content() as i32,
             }),
         )
     }
@@ -150,24 +185,56 @@ impl Service {
         }
     }
     fn fps_requested(&self, user: u32) -> bool {
+        self.fps_requested_at(user, Instant::now())
+    }
+    fn fps_requested_at(&self, user: u32, now: Instant) -> bool {
         self.peers.values().any(|p| {
-            p.user == user
-                && p.lease > Instant::now()
-                && p.demands.iter().any(|d| d.metric_id == "fps")
+            p.user == user && p.lease > now && p.demands.iter().any(|d| d.metric_id == "fps")
         })
     }
     fn notify_fps_demand(&mut self) {
+        let now = Instant::now();
         let changed: Vec<_> = self
             .users
             .iter()
-            .filter_map(|(&id, u)| (u.fps_requested != self.fps_requested(id)).then_some(id))
+            .filter_map(|(&id, u)| {
+                let requested = self.fps_requested_at(id, now);
+                (u.fps_requested != requested).then_some((id, requested))
+            })
             .collect();
-        for user in changed {
-            let value = self.fps_requested(user);
+        for (user, requested) in changed {
             let u = self.users.get_mut(&user).unwrap();
-            u.fps_requested = value;
-            if !value {
+            u.fps_requested = requested;
+            if !requested {
                 u.samples.remove("fps");
+                u.last_sampled.remove("fps");
+                u.layer_fps = None;
+                for peer in self.peers.values().filter(|peer| peer.user == user) {
+                    peer.telemetry.send_replace(None);
+                }
+            }
+            self.broadcast_state(user);
+        }
+    }
+
+    fn expire_captures(&mut self, now: u64) {
+        let expired: Vec<_> = self
+            .users
+            .iter_mut()
+            .filter_map(|(&user, state)| state.capture.expire(now).then_some(user))
+            .collect();
+        for user in expired {
+            if self.users[&user].capture.is_detailed() {
+                self.users
+                    .get_mut(&user)
+                    .unwrap()
+                    .timeline
+                    .diagnostic_samples
+                    .clear();
+                self.timeline
+                    .record(user, "recording_stopped", json!({"reason": "deadline"}));
+                self.timeline
+                    .stop(user, self.users[&user].capture.started(), "deadline");
             }
             self.broadcast_state(user);
         }
@@ -191,35 +258,8 @@ fn failure(id: u64, code: &str, message: impl Into<String>, revision: u64) -> w:
     )
 }
 
-async fn load_user(shared: &Shared, user: u32) -> io::Result<()> {
-    let (store, gate) = {
-        let s = shared.lock().await;
-        (s.store.clone(), s.commit.clone())
-    };
-    let _guard = gate.lock().await;
-    if shared.lock().await.users.contains_key(&user) {
-        return Ok(());
-    }
-    let (revision, config) = tokio::task::spawn_blocking(move || store.load(user))
-        .await
-        .map_err(io::Error::other)??;
-    shared.lock().await.users.insert(
-        user,
-        User {
-            revision,
-            config,
-            samples: BTreeMap::new(),
-            host: None,
-            layout_preview: None,
-            next: HashMap::new(),
-            fps_requested: false,
-        },
-    );
-    Ok(())
-}
-
 // Role comes from the authenticated transport (Binder/PackageManager on Android),
-// not from a hard-coded UID or the client's self-reported Hello name.
+// with the same role rules for every protocol message.
 pub async fn connect<R, W>(mut input: R, mut output: W, uid: u32, system_ui: bool, shared: Shared)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -234,14 +274,17 @@ where
         Ok(Ok(r)) => r,
         _ => return,
     };
-    let valid = matches!(&hello.body, Some(request::Body::Hello(h)) if h.protocol_version == stari_protocol::VERSION && h.client_name.len() <= 64 && h.client_version.len() <= 64);
+    let valid = matches!(&hello.body, Some(request::Body::Hello(h)) if h.protocol_version == stari_protocol::VERSION);
     if !valid || hello.id == 0 {
         let _ = frame::write(
             &mut output,
             &failure(
                 hello.id,
                 "PROTOCOL_VERSION",
-                "Hello protocol version 1 required",
+                format!(
+                    "Hello protocol version {} required",
+                    stari_protocol::VERSION
+                ),
                 0,
             ),
         )
@@ -249,7 +292,7 @@ where
         return;
     }
     let user = uid / 100_000;
-    if let Err(error) = load_user(&shared, user).await {
+    if let Err(error) = settings::load_user(&shared, user).await {
         let _ = frame::write(
             &mut output,
             &failure(hello.id, "STORAGE", error.to_string(), 0),
@@ -275,6 +318,7 @@ where
             Peer {
                 user,
                 system_ui,
+                observe_samples: false,
                 demands: Vec::new(),
                 lease: Instant::now(),
                 out: out.clone(),
@@ -283,6 +327,14 @@ where
             },
         );
         let _ = out.try_send(service.state(user, hello.id));
+        service.timeline.record(
+            user,
+            "peer_connected",
+            json!({
+                "component": if system_ui { "systemui" } else { "app" },
+                "session": service.session, "revision": service.users[&user].revision,
+            }),
+        );
         key
     };
     let writer = tokio::spawn(async move {
@@ -336,11 +388,40 @@ where
     {
         service.clear_layout(user);
     }
+    let current = service.users.get_mut(&user).unwrap();
+    let host_disconnected = current
+        .host
+        .as_ref()
+        .is_some_and(|(owner, _, _)| *owner == key);
+    if host_disconnected {
+        current.host = None;
+        current.layer_fps = None;
+        current.capture_layer_fps = None;
+        if current.samples.get("fps").is_some_and(|s| {
+            s.source.starts_with("framework.task")
+                || s.source.starts_with("mtk.fpsgo")
+                || screen_fps_source(&s.source)
+                || s.source.starts_with("surfaceflinger.")
+        }) {
+            current.samples.remove("fps");
+            current.last_sampled.remove("fps");
+            for peer in service.peers.values().filter(|p| p.user == user) {
+                peer.telemetry.send_replace(None);
+            }
+        }
+    }
+    service.timeline.record(
+        user,
+        "peer_disconnected",
+        json!({
+            "component": if system_ui { "systemui" } else { "app" },
+            "session": service.session, "revision": service.users[&user].revision,
+        }),
+    );
     service.notify_fps_demand();
-    if let Some(u) = service.users.get_mut(&user)
-        && u.host.as_ref().is_some_and(|(owner, _, _)| *owner == key)
-    {
-        u.host = None;
+    service.sampler_wakeup.send_replace(());
+    if host_disconnected {
+        service.broadcast_state(user);
     }
     drop(service);
     writer.abort();
@@ -356,9 +437,26 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
         (p.user, p.system_ui, s.users[&p.user].revision)
     };
     match request.body {
+        Some(
+            body @ (request::Body::SetConfig(_)
+            | request::Body::ResetConfig(_)
+            | request::Body::ImportConfig(_)
+            | request::Body::ExportConfig(_)
+            | request::Body::RestoreConfig(_)),
+        ) => {
+            if system_ui {
+                return failure(
+                    id,
+                    "FORBIDDEN",
+                    "Only the app can manage settings",
+                    revision,
+                );
+            }
+            settings::handle(shared, user, id, revision, request.expected_revision, body).await
+        }
         Some(request::Body::GetState(_)) => shared.lock().await.state(user, id),
         Some(request::Body::Subscribe(subscription)) => {
-            if subscription.demands.len() > 13
+            if subscription.demands.len() > stari_core::metric_ids().len()
                 || subscription.demands.iter().any(|d| {
                     !stari_core::metric_ids().contains(&d.metric_id.as_str())
                         || !(250..=60_000).contains(&d.interval_ms)
@@ -368,6 +466,8 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             }
             let mut service = shared.lock().await;
             if let Some(peer) = service.peers.get_mut(&key) {
+                peer.observe_samples =
+                    !system_ui && subscription.active && subscription.observe_samples;
                 peer.demands = if subscription.active {
                     subscription.demands
                 } else {
@@ -375,22 +475,10 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                 };
                 peer.lease = Instant::now()
                     + Duration::from_millis(u64::from(subscription.lease_ms.clamp(1000, 30_000)));
+                service.sampler_wakeup.send_replace(());
             }
             service.notify_fps_demand();
             service.state(user, id)
-        }
-        Some(request::Body::ExportConfig(_)) => {
-            let config = shared.lock().await.users[&user].config.clone();
-            match stari_core::export_config(&config) {
-                Ok(json) => reply(id, response::Body::ExportedConfig(json)),
-                Err(e) => failure(id, "EXPORT", e, revision),
-            }
-        }
-        Some(request::Body::SetConfig(change)) => {
-            let Some(config) = change.config else {
-                return failure(id, "VALIDATION", "Configuration missing", revision);
-            };
-            commit(shared, user, id, Some(change.expected_revision), config).await
         }
         Some(request::Body::LayoutPreview(preview)) => {
             if system_ui {
@@ -407,13 +495,7 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                 if preview.revision != current.revision {
                     return failure(id, "REVISION_CONFLICT", "Layout changed", current.revision);
                 }
-                let mut config = current.config.clone();
-                if preview.landscape {
-                    config.landscape_profile = Some(profile.clone());
-                } else {
-                    config.portrait_profile = Some(profile.clone());
-                }
-                if let Err(error) = stari_core::validate_config(&config) {
+                if let Err(error) = stari_core::validate_display_profile(profile) {
                     return failure(id, "VALIDATION", error, current.revision);
                 }
                 current.layout_preview = Some((key, preview.clone()));
@@ -427,37 +509,128 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             }
             reply(id, response::Body::LayoutPreview(preview))
         }
-        Some(request::Body::ResetConfig(_)) => {
-            let Some(expected) = request.expected_revision else {
+        Some(request::Body::FpsCapture(action)) => {
+            if system_ui {
                 return failure(
                     id,
-                    "REVISION_REQUIRED",
-                    "Refresh settings and send the observed revision",
+                    "FORBIDDEN",
+                    "Only the app can access FPS captures",
                     revision,
                 );
-            };
-            commit(
-                shared,
-                user,
-                id,
-                Some(expected),
-                stari_core::default_config(),
-            )
-            .await
-        }
-        Some(request::Body::ImportConfig(json)) => {
-            let Some(expected) = request.expected_revision else {
-                return failure(
-                    id,
-                    "REVISION_REQUIRED",
-                    "Refresh settings and send the observed revision",
-                    revision,
-                );
-            };
-            match stari_core::import_config(&json) {
-                Ok(config) => commit(shared, user, id, Some(expected), config).await,
-                Err(e) => failure(id, "VALIDATION", e, revision),
             }
+            // A file operation can wait for the writer without holding up telemetry.
+            let _guard = if action == w::FpsCaptureAction::FpsCaptureGet as i32 {
+                None
+            } else {
+                let change = shared.lock().await.users[&user].capture_change.clone();
+                Some(change.lock_owned().await)
+            };
+            let mut service = shared.lock().await;
+            let now = platform::boottime_ms();
+            service.expire_captures(now);
+            let current = service.users.get_mut(&user).unwrap();
+            let capture = &mut current.capture;
+            let offset = match request.capture_cursor {
+                None => 0,
+                Some(cursor)
+                    if action == w::FpsCaptureAction::FpsCaptureGet as i32
+                        && cursor.started_boottime_ms == capture.started() =>
+                {
+                    cursor.offset as usize
+                }
+                Some(_) => return failure(id, "CAPTURE_CHANGED", "帧率记录已切换", revision),
+            };
+            let changed = match w::FpsCaptureAction::try_from(action) {
+                Ok(
+                    start @ (w::FpsCaptureAction::FpsCaptureStart
+                    | w::FpsCaptureAction::FpsCaptureStartDetailed),
+                ) => {
+                    let Some(options) = request
+                        .capture_options
+                        .filter(|options| options.duration_seconds > 0)
+                    else {
+                        return failure(
+                            id,
+                            "VALIDATION",
+                            "Recording duration is required",
+                            revision,
+                        );
+                    };
+                    let Some(next) = capture.next_run(
+                        now,
+                        start == w::FpsCaptureAction::FpsCaptureStartDetailed,
+                        options,
+                    ) else {
+                        return reply(id, response::Body::FpsCapture(capture.page(offset)));
+                    };
+                    if next.is_detailed() {
+                        let ready = service.timeline.start(
+                            user,
+                            next.started(),
+                            next.deadline(now),
+                            next.content(),
+                        );
+                        drop(service);
+                        let written = ready
+                            .await
+                            .map_err(std::io::Error::other)
+                            .and_then(std::convert::identity);
+                        if let Err(error) = written {
+                            return failure(
+                                id,
+                                "STORAGE",
+                                format!("无法创建详细记录：{error}"),
+                                revision,
+                            );
+                        }
+                        service = shared.lock().await;
+                    }
+                    service.users.get_mut(&user).unwrap().capture = next;
+                    true
+                }
+                Ok(w::FpsCaptureAction::FpsCaptureStop) => capture.stop(now),
+                Ok(w::FpsCaptureAction::FpsCaptureGet) => false,
+                _ => return failure(id, "VALIDATION", "Unknown FPS capture action", revision),
+            };
+            let current = service.users.get_mut(&user).unwrap();
+            let snapshot = current.capture.page(offset);
+            if changed {
+                current.capture_layer_fps = None;
+                if snapshot.detailed {
+                    current.timeline.diagnostic_samples.clear();
+                    if snapshot.active {
+                        current.timeline.next_detail = 0;
+                        service.timeline.record(
+                            user,
+                            "recording_started",
+                            json!({
+                                "deadline_ms": snapshot.deadline_boottime_ms, "mode": "detailed",
+                                "content": snapshot.content().as_str_name(),
+                            }),
+                        );
+                    } else {
+                        service.timeline.record(
+                            user,
+                            "recording_stopped",
+                            json!({"reason": "manual"}),
+                        );
+                        service
+                            .timeline
+                            .stop(user, snapshot.started_boottime_ms, "manual");
+                    }
+                }
+                service.broadcast_state(user);
+                service.sampler_wakeup.send_replace(());
+            }
+            if snapshot.detailed && !snapshot.active {
+                // The app reads the recording from a separate thread as soon as it has this snapshot.
+                let flushed = service.timeline.flush();
+                drop(service);
+                if flushed.await.is_err() {
+                    return failure(id, "TIMELINE_WRITE", "详细记录写入线程已退出", revision);
+                }
+            }
+            reply(id, response::Body::FpsCapture(snapshot))
         }
         Some(request::Body::HostReport(mut report)) => {
             if !system_ui {
@@ -468,19 +641,121 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                     revision,
                 );
             }
-            if report.detail.len() > 4096 || report.mode.len() > 32 || report.version.len() > 64 {
+            if report.detail.len() > 4096
+                || report.mode.len() > 32
+                || report.version.len() > 64
+                || report.reload_token.len() > 36
+            {
                 return failure(id, "VALIDATION", "Oversized host report", revision);
             }
-            report.boottime_ms = platform::boottime_ms();
-            if let Some(fps) = &report.fps
-                && !valid_fps(fps, report.boottime_ms)
-            {
-                return failure(id, "VALIDATION", "Invalid or unscoped FPS sample", revision);
+            if report.foreground.as_ref().is_some_and(|task| {
+                task.activity.len() > 320
+                    || (!task.package_name.is_empty() && !valid_package(&task.package_name))
+            }) {
+                return failure(id, "VALIDATION", "Invalid foreground package", revision);
             }
+            if report.display.as_ref().is_some_and(|display| {
+                [&display.expected_items, &display.displayed_items]
+                    .into_iter()
+                    .any(|items| {
+                        items.len() > stari_core::metric_ids().len()
+                            || items
+                                .iter()
+                                .any(|item| !stari_core::metric_ids().contains(&item.as_str()))
+                    })
+            }) {
+                return failure(id, "VALIDATION", "Invalid display metrics", revision);
+            }
+            report.boottime_ms = platform::boottime_ms();
+            report.fps = report
+                .fps
+                .take()
+                .map(|fps| checked_host_fps(fps, report.boottime_ms));
             let mut service = shared.lock().await;
-            service.users.get_mut(&user).unwrap().host =
-                Some((key, Instant::now(), report.clone()));
-            for peer in service.peers.values().filter(|p| p.user == user) {
+            let current = service.users.get_mut(&user).unwrap();
+            if current.capture.generation(report.boottime_ms).is_some() {
+                report.capture_task_fps = capture_host_fps(
+                    report.capture_task_fps.take(),
+                    report.boottime_ms,
+                    "framework.task",
+                );
+                report.capture_screen_fps = capture_host_fps(
+                    report.capture_screen_fps.take(),
+                    report.boottime_ms,
+                    "panel:",
+                );
+                report.capture_display_fps = report.capture_display_fps.take().filter(|sample| {
+                    valid_fps_shape(sample) && sample.boottime_ms <= report.boottime_ms
+                });
+            } else {
+                report.capture_task_fps = None;
+                report.capture_screen_fps = None;
+                report.capture_display_fps = None;
+            }
+            let old_target = foreground_task(current, report.boottime_ms);
+            let new_target = foreground_from_report(
+                key,
+                current.foreground_generation,
+                &report,
+                report.boottime_ms,
+            );
+            let target_changed = old_target != new_target;
+            if target_changed {
+                current.foreground_generation += 1;
+                current.layer_fps = None;
+                current.capture_layer_fps = None;
+                if current.config.fps_source != "panel" {
+                    current.samples.remove("fps");
+                    // A task callback spans its activities. The sampled layer does not.
+                    if matches!(current.config.fps_source.as_str(), "" | "task")
+                        && old_target
+                            .as_ref()
+                            .zip(new_target.as_ref())
+                            .is_some_and(|(old, new)| old.same_task(new))
+                        && let Some(fps) = report.fps.as_ref().filter(|sample| {
+                            sample.quality == w::Quality::Valid as i32
+                                && task_identity(&sample.source)
+                                    == reported_task(&report, report.boottime_ms)
+                                && !sample_expired(sample, 1_000, report.boottime_ms)
+                        })
+                    {
+                        current.samples.insert("fps".into(), fps.clone());
+                    }
+                    current.last_sampled.remove("fps");
+                }
+            }
+            let previous = current.host.as_ref().map(|(_, _, report)| report);
+            let event = (target_changed || display_changed(previous, &report)).then(|| {
+                let display = report.display.as_ref().map(|display| json!({
+                    "revision": display.applied_revision, "charging": display.charging,
+                    "interactive": display.interactive, "landscape": display.landscape,
+                    "expected_items": display.expected_items, "displayed_items": display.displayed_items,
+                    "fps": display.displayed_fps.as_ref().map(|sample| timeline::reading(sample, false)),
+                }));
+                json!({
+                        "attached": report.attached, "mode": report.mode, "reason": report.detail,
+                        "version": report.version, "display": display, "revision": current.revision,
+                        "foreground_generation": current.foreground_generation,
+                })
+            });
+            current.host = Some((key, Instant::now(), report.clone()));
+            if let Some(event) = event {
+                service.timeline.record(user, "display", event);
+            }
+            if target_changed && service.users[&user].config.fps_source != "panel" {
+                for peer in service.peers.values().filter(|p| p.user == user) {
+                    peer.telemetry.send_replace(None);
+                }
+                service.broadcast_state(user);
+            }
+            if target_changed {
+                service.sampler_wakeup.send_replace(());
+            }
+            for peer in service
+                .peers
+                .values()
+                .filter(|p| p.user == user && !p.system_ui)
+            {
                 let _ = peer
                     .out
                     .try_send(reply(0, response::Body::HostReport(report.clone())));
@@ -491,235 +766,65 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
     }
 }
 
-async fn commit(
-    shared: &Shared,
-    user: u32,
-    id: u64,
-    expected: Option<u64>,
-    mut config: w::Configuration,
-) -> w::Response {
-    if let Err(error) = stari_core::validate_config(&config) {
-        return failure(id, "VALIDATION", error, 0);
-    }
-    stari_core::migrate_landscape_only(&mut config);
-    let gate = shared.lock().await.commit.clone();
-    let _guard = gate.lock().await;
-    let (store, revision) = {
-        let s = shared.lock().await;
-        (s.store.clone(), s.users[&user].revision)
+fn display_changed(previous: Option<&w::HostReport>, next: &w::HostReport) -> bool {
+    let Some(previous) = previous else {
+        return true;
     };
-    if expected != Some(revision) {
-        return failure(
-            id,
-            "REVISION_CONFLICT",
-            "Refresh settings before saving",
-            revision,
-        );
+    if previous.attached != next.attached
+        || previous.mode != next.mode
+        || previous.detail != next.detail
+        || previous.version != next.version
+    {
+        return true;
     }
-    let Some(next_revision) = revision.checked_add(1) else {
-        return failure(id, "STORAGE", "Revision exhausted", revision);
-    };
-    let stored = config.clone();
-    match tokio::task::spawn_blocking(move || store.save(user, next_revision, stored)).await {
-        Ok(Ok(())) => {}
-        result => {
-            return failure(
-                id,
-                "STORAGE",
-                format!("Could not confirm durable configuration save: {result:?}"),
-                revision,
-            );
+    match (&previous.display, &next.display) {
+        (Some(old), Some(new)) => {
+            old.applied_revision != new.applied_revision
+                || old.charging != new.charging
+                || old.interactive != new.interactive
+                || old.landscape != new.landscape
+                || old.expected_items != new.expected_items
+                || old.displayed_items != new.displayed_items
         }
+        (None, None) => false,
+        _ => true,
     }
-    let mut s = shared.lock().await;
-    let u = s.users.get_mut(&user).unwrap();
-    let gpu_changed = u.config.gpu_profile != config.gpu_profile;
-    let power_changed = u.config.power_multiplier != config.power_multiplier;
-    if gpu_changed {
-        u.samples.remove("gpu");
-    }
-    if power_changed {
-        u.samples.remove("battery_power");
-    }
-    u.revision = next_revision;
-    u.config = config;
-    u.next.clear();
-    if gpu_changed || power_changed {
-        for peer in s.peers.values().filter(|p| p.user == user) {
-            peer.telemetry.send_replace(None);
-        }
-    }
-    s.broadcast_state(user);
-    s.clear_layout(user);
-    s.state(user, id)
 }
 
-pub struct Job {
-    user: u32,
-    revision: u64,
-    ids: Vec<String>,
-    profile: String,
-    multiplier: f64,
-}
-pub struct Finished {
-    user: u32,
-    revision: u64,
-    samples: Vec<w::Sample>,
-}
+mod fps;
+mod sampler;
+mod settings;
 
-fn valid_fps(sample: &w::Sample, now: u64) -> bool {
-    let source = sample.source.strip_prefix("framework.task:");
-    let identity = source
-        .and_then(|s| s.split_once(':'))
-        .is_some_and(|(id, package)| {
-            id.parse::<u32>().is_ok()
-                && !package.is_empty()
-                && package.len() <= 255
-                && package
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
-        });
-    // Unavailable/stale results carry the same target identity where known.
-    sample.metric_id == "fps"
-        && sample.unit == "fps"
-        && sample.value.is_finite()
-        && (0.0..=1000.0).contains(&sample.value)
-        && sample.source.len() <= 320
-        && sample.detail.len() <= 4096
-        && sample.text.len() <= 256
-        && sample.values.len() <= 16
-        && (sample.quality != w::Quality::Valid as i32
-            || (identity
-                && sample.boottime_ms <= now
-                && now.saturating_sub(sample.boottime_ms) <= 5000))
-}
-
-fn host_fps(user: &User, now: u64) -> Option<w::Sample> {
-    let (_, received, report) = user.host.as_ref()?;
-    if received.elapsed() > Duration::from_secs(30) {
-        return None;
-    }
-    let mut sample = report.fps.clone()?;
-    if sample.quality == w::Quality::Valid as i32 && now.saturating_sub(sample.boottime_ms) > 3000 {
-        sample.quality = w::Quality::Stale as i32;
-        sample.detail = "Task FPS callback expired".into();
-    }
-    Some(sample)
-}
-
-fn prefer_task_fps(root: &w::Sample, task: Option<w::Sample>) -> w::Sample {
-    task.filter(|sample| sample.quality == w::Quality::Valid as i32)
-        .unwrap_or_else(|| root.clone())
-}
-type Worker = std::sync::mpsc::SyncSender<Job>;
-type WorkerStart = (
-    Worker,
-    mpsc::Receiver<Finished>,
-    oneshot::Receiver<Vec<w::Capability>>,
-);
-
-pub fn worker() -> WorkerStart {
-    let (jobs, input) = std::sync::mpsc::sync_channel::<Job>(1);
-    let (output, results) = mpsc::channel(1);
-    let (capabilities, ready) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("stari-sampler".into())
-        .spawn(move || {
-            let collector = stari_core::Collector::new();
-            let _ = capabilities.send(collector.capabilities());
-            let mut collectors = HashMap::from([(0, collector)]);
-            while let Ok(job) = input.recv() {
-                let samples = collectors
-                    .entry(job.user)
-                    .or_insert_with(stari_core::Collector::new)
-                    .sample(&job.ids, &job.profile, job.multiplier);
-                if output
-                    .blocking_send(Finished {
-                        user: job.user,
-                        revision: job.revision,
-                        samples,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .expect("sampling thread");
-    (jobs, results, ready)
-}
-
-pub async fn schedule(shared: Shared, worker: Worker, mut results: mpsc::Receiver<Finished>) {
-    let mut timer = tokio::time::interval(Duration::from_millis(100));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut busy = false;
-    let mut pending: Vec<Job> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = timer.tick() => {
-                let mut service = shared.lock().await;
-                service.notify_fps_demand();
-                if busy { continue; }
-                let now = Instant::now();
-                let mut aggregate: BTreeMap<(u32, String), u32> = BTreeMap::new();
-                for peer in service.peers.values().filter(|p| p.lease > now) {
-                    for demand in &peer.demands {
-                        if matches!(demand.metric_id.as_str(), "time" | "date") { continue; }
-                        aggregate.entry((peer.user, demand.metric_id.clone())).and_modify(|period| *period = (*period).min(demand.interval_ms)).or_insert(demand.interval_ms);
-                    }
-                }
-                let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-                for ((user, metric), period) in aggregate {
-                    let u = service.users.get_mut(&user).unwrap();
-                    if u.next.get(&metric).is_none_or(|due| now >= *due) {
-                        u.next.insert(metric.clone(), now + Duration::from_millis(u64::from(period)));
-                        groups.entry(user).or_default().push(metric);
-                    }
-                }
-                pending = groups.into_iter().map(|(user, ids)| {
-                    let u = &service.users[&user];
-                    Job { user, revision: u.revision, ids, profile: u.config.gpu_profile.clone(), multiplier: u.config.power_multiplier }
-                }).collect();
-                if let Some(job) = pending.pop() {
-                    busy = worker.try_send(job).is_ok();
-                }
-            }
-            result = results.recv() => {
-                let Some(mut result) = result else { break };
-                let mut service = shared.lock().await;
-                if service.users.get(&result.user).is_some_and(|u| u.revision == result.revision) {
-                    for sample in &mut result.samples {
-                        if sample.metric_id == "fps"
-                            && let Some(fps) = host_fps(&service.users[&result.user], platform::boottime_ms()) {
-                            *sample = prefer_task_fps(sample, Some(fps));
-                        }
-                    }
-                    let now = Instant::now();
-                    service.sequence += 1;
-                    let sequence = service.sequence;
-                    let session_id = service.session.clone();
-                    for sample in &result.samples { service.users.get_mut(&result.user).unwrap().samples.insert(sample.metric_id.clone(), sample.clone()); }
-                    for peer in service.peers.values().filter(|p| p.user == result.user && p.lease > now) {
-                        let samples: Vec<_> = result.samples.iter().filter(|s| peer.demands.iter().any(|d| d.metric_id == s.metric_id)).cloned().collect();
-                        if !samples.is_empty() { peer.telemetry.send_replace(Some(w::Telemetry { session_id: session_id.clone(), sequence, samples })); }
-                    }
-                }
-                busy = false;
-                // Recheck leases immediately before each queued user's work.
-                while let Some(job) = pending.pop() {
-                    if service.peers.values().any(|p| p.user == job.user && p.lease > Instant::now() && !p.demands.is_empty()) {
-                        busy = worker.try_send(job).is_ok();
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
+use fps::{
+    Foreground, capture_host_fps, checked_host_fps, foreground_from_report, foreground_task,
+    fps_interval_ms, reported_task, sample_expired, screen_fps_source, task_identity,
+    valid_fps_shape, valid_package,
+};
+pub use sampler::start_sampler;
 
 #[cfg(test)]
 mod tests {
+    use super::fps::{FpsKernelCandidates, fps_status, prefer_task_fps, valid_fps};
+    use super::sampler::{Finished, dispatch, due_jobs, publish_samples};
     use super::*;
+
+    #[test]
+    fn expiry_matches_android_at_interval_boundaries() {
+        let mut sample = w::Sample {
+            metric_id: "gpu".into(),
+            boottime_ms: 100_000,
+            ..Default::default()
+        };
+        assert!(!sample_expired(&sample, 1_000, 105_000));
+        assert!(sample_expired(&sample, 1_000, 105_001));
+        assert!(!sample_expired(&sample, 4_000, 112_000));
+        assert!(sample_expired(&sample, 1_000, 99_999));
+        sample.metric_id = "fps".into();
+        assert!(!sample_expired(&sample, 1_000, 103_000));
+        assert!(sample_expired(&sample, 1_000, 103_001));
+        assert!(!sample_expired(&sample, 10_000, 112_000));
+        assert!(sample_expired(&sample, 10_000, 112_001));
+    }
 
     #[test]
     fn fps_identity_and_callback_time_are_required_for_valid_value() {
@@ -739,11 +844,234 @@ mod tests {
         sample.source = "framework.task:42:com.example.game".into();
         sample.boottime_ms = now - 6000;
         assert!(!valid_fps(&sample, now));
+        assert_eq!(
+            checked_host_fps(sample.clone(), now).quality,
+            w::Quality::Stale as i32
+        );
         sample.boottime_ms = now + 1;
         assert!(!valid_fps(&sample, now));
         sample.boottime_ms = now;
         sample.value = f64::NAN;
         assert!(!valid_fps(&sample, now));
+    }
+
+    #[test]
+    fn a_verified_foreground_outlives_an_idle_tasks_last_frame() {
+        let now = 20_000;
+        let mut report = w::HostReport {
+            fps: Some(w::Sample {
+                source: "framework.task:42:io.stari.monitor.rs".into(),
+                boottime_ms: now - 7_000,
+                ..Default::default()
+            }),
+            foreground: Some(w::ForegroundTask {
+                task_id: 42,
+                package_name: "io.stari.monitor.rs".into(),
+                boottime_ms: now,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            reported_task(&report, now),
+            Some((42, "io.stari.monitor.rs"))
+        );
+        assert_eq!(reported_task(&report, now + 6_001), None);
+        report.fps.as_mut().unwrap().boottime_ms = now;
+        report.foreground = Some(Default::default());
+        assert_eq!(reported_task(&report, now), None);
+        report.foreground = None;
+        assert_eq!(reported_task(&report, now), None);
+    }
+
+    #[tokio::test]
+    async fn interval_change_and_unread_telemetry_use_current_subscription() {
+        let shared = Arc::new(Mutex::new(Service::new(
+            Store(std::env::temp_dir().join("stari-test-telemetry")),
+            vec![],
+        )));
+        settings::load_user(&shared, 0).await.unwrap();
+        let mut service = shared.lock().await;
+        let now = Instant::now();
+        let (out, _controls) = mpsc::channel(1);
+        let (telemetry, live) = watch::channel(None);
+        let (layout, _layouts) = watch::channel(None);
+        let demand = |metric_id: &str, interval_ms| w::Demand {
+            metric_id: metric_id.into(),
+            interval_ms,
+        };
+        service.peers.insert(
+            1,
+            Peer {
+                user: 0,
+                system_ui: false,
+                observe_samples: false,
+                demands: vec![demand("cpu", 60_000), demand("gpu", 60_000)],
+                lease: now + Duration::from_secs(30),
+                out,
+                telemetry,
+                layout,
+            },
+        );
+        let (telemetry, observer) = watch::channel(None);
+        service.peers.insert(
+            2,
+            Peer {
+                user: 0,
+                system_ui: false,
+                observe_samples: true,
+                demands: Vec::new(),
+                lease: now + Duration::from_secs(30),
+                out: mpsc::channel(1).0,
+                telemetry,
+                layout: watch::channel(None).0,
+            },
+        );
+        let mut pending = due_jobs(&service, now);
+        assert_eq!(pending[0].ids, ["cpu", "gpu"]);
+        let (unavailable_worker, _unavailable_receiver) = std::sync::mpsc::sync_channel(0);
+        assert!(!dispatch(&mut service, &unavailable_worker, &mut pending));
+        assert!(service.users[&0].last_sampled.is_empty());
+        pending = due_jobs(&service, now);
+        let (worker, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(dispatch(&mut service, &worker, &mut pending));
+        assert!(receiver.try_recv().is_ok());
+        let later = now + Duration::from_millis(500);
+        assert!(due_jobs(&service, later).is_empty());
+        service.peers.get_mut(&1).unwrap().demands[0].interval_ms = 250;
+        let mut pending = due_jobs(&service, later);
+        assert_eq!(pending[0].ids, ["cpu"]);
+        service.peers.get_mut(&1).unwrap().demands[0].interval_ms = 60_000;
+        assert!(!dispatch(&mut service, &worker, &mut pending));
+        assert!(receiver.try_recv().is_err());
+
+        let sample = |metric_id: &str| w::Sample {
+            metric_id: metric_id.into(),
+            quality: w::Quality::Valid as i32,
+            ..Default::default()
+        };
+        for samples in [vec![sample("cpu"), sample("ram")], vec![sample("gpu")]] {
+            let inputs = (&service.users[&0].config).into();
+            publish_samples(
+                &mut service,
+                Finished {
+                    detail_started: None,
+                    user: 0,
+                    inputs,
+                    samples,
+                    foreground: None,
+                    capture: None,
+                },
+                later,
+            );
+        }
+        let latest = live.borrow();
+        assert!(
+            latest
+                .as_ref()
+                .unwrap()
+                .samples
+                .iter()
+                .map(|s| s.metric_id.as_str())
+                .eq(["cpu", "gpu"])
+        );
+        let observed = observer.borrow();
+        assert!(
+            observed
+                .as_ref()
+                .unwrap()
+                .samples
+                .iter()
+                .map(|s| s.metric_id.as_str())
+                .eq(["cpu", "gpu"])
+        );
+        service.peers.remove(&1);
+        assert!(due_jobs(&service, later).is_empty());
+    }
+
+    #[tokio::test]
+    async fn saving_settings_resamples_only_changed_inputs() {
+        let path =
+            std::env::temp_dir().join(format!("stari-setting-sampling-{}", std::process::id()));
+        let store = Store::initialize(path.clone()).unwrap();
+        let shared = Arc::new(Mutex::new(Service::new(store, vec![])));
+        settings::load_user(&shared, 0).await.unwrap();
+        let now = Instant::now();
+        let (out, _control) = mpsc::channel(1);
+        let (inputs, config) = {
+            let mut service = shared.lock().await;
+            let current = service.users.get_mut(&0).unwrap();
+            current
+                .last_sampled
+                .extend([("cpu".into(), now), ("gpu".into(), now)]);
+            let inputs = (&current.config).into();
+            let mut config = current.config.clone();
+            config.bold = !config.bold;
+            config.gpu_profile = "qualcomm".into();
+            service.peers.insert(
+                1,
+                Peer {
+                    user: 0,
+                    system_ui: false,
+                    observe_samples: false,
+                    demands: ["cpu", "gpu"]
+                        .map(|id| w::Demand {
+                            metric_id: id.into(),
+                            interval_ms: 60_000,
+                        })
+                        .into(),
+                    lease: now + Duration::from_secs(30),
+                    out,
+                    telemetry: watch::channel(None).0,
+                    layout: watch::channel(None).0,
+                },
+            );
+            (inputs, config)
+        };
+        let saved = settings::handle(
+            &shared,
+            0,
+            1,
+            0,
+            Some(0),
+            request::Body::SetConfig(w::ConfigChange {
+                expected_revision: 0,
+                config: Some(config),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&saved.body, Some(response::Body::State(state)) if state.revision == 1),
+            "settings response: {:?}",
+            saved.body
+        );
+        let mut service = shared.lock().await;
+        let due = due_jobs(&service, Instant::now());
+        let ids: Vec<_> = due.into_iter().flat_map(|job| job.ids).collect();
+        assert_eq!(ids, ["gpu"]);
+        publish_samples(
+            &mut service,
+            Finished {
+                user: 0,
+                inputs,
+                foreground: None,
+                capture: None,
+                detail_started: None,
+                samples: ["cpu", "gpu"]
+                    .map(|id| w::Sample {
+                        metric_id: id.into(),
+                        quality: w::Quality::Valid as i32,
+                        ..Default::default()
+                    })
+                    .into(),
+            },
+            Instant::now(),
+        );
+        assert!(service.users[&0].samples.contains_key("cpu"));
+        assert!(!service.users[&0].samples.contains_key("gpu"));
+        drop(service);
+        drop(shared);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -785,11 +1113,19 @@ mod tests {
                 User {
                     revision: 0,
                     config: stari_core::default_config(),
+                    config_checkpoint: None,
+                    config_notice: String::new(),
                     samples: BTreeMap::new(),
                     host: None,
+                    foreground_generation: 0,
                     layout_preview: None,
-                    next: HashMap::new(),
+                    last_sampled: HashMap::new(),
                     fps_requested: false,
+                    layer_fps: None,
+                    capture: Capture::default(),
+                    capture_change: Default::default(),
+                    capture_layer_fps: None,
+                    timeline: Default::default(),
                 },
             );
             s.peers.insert(
@@ -797,6 +1133,7 @@ mod tests {
                 Peer {
                     user: 0,
                     system_ui: true,
+                    observe_samples: false,
                     demands: vec![
                         w::Demand {
                             metric_id: "cpu".into(),
@@ -816,12 +1153,27 @@ mod tests {
         }
         let (jobs, input) = std::sync::mpsc::sync_channel(1);
         let (output, results) = mpsc::channel(1);
-        let task = tokio::spawn(schedule(shared.clone(), jobs, results));
+        let task = tokio::spawn(sampler::schedule(shared.clone(), jobs, results));
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(input.try_recv().is_err());
         assert!(!shared.lock().await.fps_requested(0));
-        shared.lock().await.peers.get_mut(&1).unwrap().lease =
-            Instant::now() + Duration::from_secs(10);
+        let demands = shared.lock().await.peers[&1].demands.clone();
+        let subscribe = |demands| w::Request {
+            id: 1,
+            body: Some(request::Body::Subscribe(w::Subscription {
+                demands,
+                active: true,
+                lease_ms: 10_000,
+                observe_samples: false,
+            })),
+            expected_revision: None,
+            capture_options: None,
+            capture_cursor: None,
+        };
+        assert!(matches!(
+            handle(1, subscribe(demands.clone()), &shared).await.body,
+            Some(response::Body::State(_))
+        ));
         let job = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(job) = input.try_recv() {
@@ -838,20 +1190,152 @@ mod tests {
             Instant::now() - Duration::from_secs(1);
         output
             .send(Finished {
+                detail_started: None,
                 user: 0,
-                revision: 0,
-                samples: vec![],
+                inputs: job.inputs,
+                samples: vec![w::Sample {
+                    metric_id: "cpu".into(),
+                    ..Default::default()
+                }],
+                foreground: None,
+                capture: None,
             })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!shared.lock().await.users[&0].fps_requested);
         assert!(input.try_recv().is_err());
+        {
+            let state = shared.lock().await;
+            assert!(!state.users[&0].samples.contains_key("cpu"));
+            assert!(!state.users[&0].last_sampled.contains_key("cpu"));
+        }
+        let mut demands = demands;
+        demands[0].interval_ms = 60_000;
+        handle(1, subscribe(demands), &shared).await;
+        let resumed_job = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(job) = input.try_recv() {
+                    break job;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(resumed_job.ids.iter().any(|id| id == "cpu"));
         task.abort();
+    }
+
+    async fn exchange(
+        client: &mut tokio::io::DuplexStream,
+        id: u64,
+        body: request::Body,
+    ) -> w::Response {
+        let capture_options = matches!(&body, request::Body::FpsCapture(action) if *action == w::FpsCaptureAction::FpsCaptureStart as i32)
+            .then_some(w::CaptureOptions {
+                duration_seconds: 30,
+                content: w::CaptureContent::CaptureFpsOnly as i32,
+            });
+        frame::write(
+            client,
+            &w::Request {
+                id,
+                body: Some(body),
+                expected_revision: None,
+                capture_options,
+                capture_cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            let response: w::Response = frame::read(client).await.unwrap();
+            if response.id == id {
+                return response;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn returning_to_a_task_does_not_reuse_its_previous_sampling_context() {
+        let dir = std::env::temp_dir().join(format!("stari-task-switch-{}", std::process::id()));
+        let shared = Arc::new(Mutex::new(Service::new(Store(dir), vec![])));
+        settings::load_user(&shared, 0).await.unwrap();
+        let (out, _controls) = mpsc::channel(16);
+        let (telemetry, _live) = watch::channel(None);
+        let (layout, _layouts) = watch::channel(None);
+        shared.lock().await.peers.insert(
+            1,
+            Peer {
+                user: 0,
+                system_ui: true,
+                observe_samples: false,
+                demands: vec![],
+                lease: Instant::now(),
+                out,
+                telemetry,
+                layout,
+            },
+        );
+        let report = |task_id, package_name: &str, transition_generation| w::Request {
+            id: 1,
+            body: Some(request::Body::HostReport(w::HostReport {
+                foreground: Some(w::ForegroundTask {
+                    task_id,
+                    package_name: package_name.into(),
+                    transition_generation,
+                    boottime_ms: platform::boottime_ms().max(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        // Desktop boot time is relative to the first call in this process.
+        platform::boottime_ms();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        handle(1, report(7, "app.game", 1), &shared).await;
+        let before =
+            foreground_task(&shared.lock().await.users[&0], platform::boottime_ms()).unwrap();
+        handle(1, report(7, "app.game", 1), &shared).await;
+        assert!(
+            foreground_task(&shared.lock().await.users[&0], platform::boottime_ms()).as_ref()
+                == Some(&before)
+        );
+        handle(1, report(8, "app.other", 2), &shared).await;
+        handle(1, report(7, "app.game", 3), &shared).await;
+        let after =
+            foreground_task(&shared.lock().await.users[&0], platform::boottime_ms()).unwrap();
+        assert_eq!(before.package, after.package);
+        assert!(before != after);
+        handle(1, report(7, "app.game", 5), &shared).await;
+        assert!(
+            foreground_task(&shared.lock().await.users[&0], platform::boottime_ms()).as_ref()
+                != Some(&after)
+        );
     }
 
     #[tokio::test]
     async fn protocol_handshake_persistence_and_cas() {
+        async fn save(
+            client: &mut tokio::io::DuplexStream,
+            id: u64,
+            expected_revision: u64,
+            config: w::Configuration,
+        ) -> Option<response::Body> {
+            exchange(
+                client,
+                id,
+                request::Body::SetConfig(w::ConfigChange {
+                    expected_revision,
+                    config: Some(config),
+                }),
+            )
+            .await
+            .body
+        }
+
         let dir = std::env::temp_dir().join(format!("stari-service-{}", std::process::id()));
         let shared = Arc::new(Mutex::new(Service::new(
             Store::initialize(dir.clone()).unwrap(),
@@ -863,9 +1347,10 @@ mod tests {
         let request = w::Request {
             id: 1,
             expected_revision: None,
+            capture_options: None,
+            capture_cursor: None,
             body: Some(request::Body::Hello(w::Hello {
-                protocol_version: 1,
-                ..Default::default()
+                protocol_version: stari_protocol::VERSION,
             })),
         };
         frame::write(&mut client, &request).await.unwrap();
@@ -891,21 +1376,19 @@ mod tests {
                 );
             }
         }
-        config.offset_x_dp = 12;
-        let Some(response::Body::State(state)) =
-            commit(&shared, 0, 2, Some(0), config.clone()).await.body
+        config.portrait_profile.as_mut().unwrap().offset_x_dp = 12;
+        let Some(response::Body::State(state)) = save(&mut client, 2, 0, config.clone()).await
         else {
             panic!("Layout save failed");
         };
         assert_eq!(state.revision, 1);
         assert_eq!(state.samples.len(), 3);
         assert!(
-            matches!(commit(&shared, 0, 3, Some(0), config.clone()).await.body, Some(response::Body::Error(w::Failure { code, .. })) if code == "REVISION_CONFLICT")
+            matches!(save(&mut client, 3, 0, config.clone()).await, Some(response::Body::Error(w::Failure { code, .. })) if code == "REVISION_CONFLICT")
         );
         config.gpu_profile = "mtk".into();
-        config.power_multiplier = 1.0;
-        let Some(response::Body::State(state)) = commit(&shared, 0, 4, Some(1), config).await.body
-        else {
+        config.power_multiplier = 1.25;
+        let Some(response::Body::State(state)) = save(&mut client, 4, 1, config).await else {
             panic!("Calibration save failed");
         };
         assert_eq!(state.samples.len(), 1);
@@ -913,32 +1396,11 @@ mod tests {
         assert_eq!(Store(dir.clone()).load(0).unwrap().0, 2);
         drop(client);
         task.await.unwrap();
+        drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn transport_uid_controls_user_and_host_privileges() {
-        async fn exchange(
-            client: &mut tokio::io::DuplexStream,
-            id: u64,
-            body: request::Body,
-        ) -> w::Response {
-            frame::write(
-                client,
-                &w::Request {
-                    id,
-                    body: Some(body),
-                    expected_revision: None,
-                },
-            )
-            .await
-            .unwrap();
-            loop {
-                let response: w::Response = frame::read(client).await.unwrap();
-                if response.id == id {
-                    return response;
-                }
-            }
-        }
         let dir = std::env::temp_dir().join(format!("stari-uid-{}", std::process::id()));
         let shared = Arc::new(Mutex::new(Service::new(
             Store::initialize(dir.clone()).unwrap(),
@@ -962,15 +1424,12 @@ mod tests {
                 host,
                 shared.clone(),
             )));
-            // A claimed name does not grant host rights or select another Android user.
             assert!(
                 exchange(
                     &mut client,
                     1,
                     request::Body::Hello(w::Hello {
-                        protocol_version: 1,
-                        client_name: "systemui".into(),
-                        ..Default::default()
+                        protocol_version: stari_protocol::VERSION,
                     })
                 )
                 .await
@@ -988,15 +1447,208 @@ mod tests {
         assert!(
             matches!(denied.body, Some(response::Body::Error(w::Failure { code, .. })) if code == "FORBIDDEN")
         );
+        let mut host_config = stari_core::default_config();
+        host_config.portrait_profile.as_mut().unwrap().offset_x_dp = 17;
+        let host_backup = stari_core::export_config(&host_config).unwrap();
+        for (index, action) in [
+            request::Body::SetConfig(w::ConfigChange {
+                expected_revision: 0,
+                config: Some(host_config),
+            }),
+            request::Body::ResetConfig(true),
+            request::Body::ImportConfig(host_backup),
+            request::Body::ExportConfig(true),
+            request::Body::RestoreConfig(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = exchange(&mut clients[2], 20 + index as u64, action).await;
+            assert!(matches!(
+                result.body,
+                Some(response::Body::Error(w::Failure { code, current_revision: 0, .. }))
+                    if code == "FORBIDDEN"
+            ));
+        }
+        assert!(matches!(
+            exchange(&mut clients[0], 20, request::Body::ExportConfig(true))
+                .await
+                .body,
+            Some(response::Body::ExportedConfig(_))
+        ));
+        let capture_action = |action: w::FpsCaptureAction| request::Body::FpsCapture(action as i32);
+        let start = capture_action(w::FpsCaptureAction::FpsCaptureStart);
+        let denied = exchange(&mut clients[2], 10, start.clone()).await;
+        assert!(
+            matches!(denied.body, Some(response::Body::Error(w::Failure { code, .. })) if code == "FORBIDDEN")
+        );
+        assert!(matches!(
+            exchange(&mut clients[0], 10, start).await.body,
+            Some(response::Body::FpsCapture(snapshot)) if snapshot.active && snapshot.points.is_empty()
+        ));
+        let get = capture_action(w::FpsCaptureAction::FpsCaptureGet);
+        assert!(matches!(
+            exchange(&mut clients[1], 10, get.clone()).await.body,
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.deadline_boottime_ms == 0
+        ));
+        assert!(matches!(
+            exchange(&mut clients[2], 11, request::Body::GetState(true)).await.body,
+            Some(response::Body::State(state)) if state.fps_capture_active && !state.host_fps_requested
+        ));
+        {
+            let mut service = shared.lock().await;
+            let now = Instant::now();
+            let mut due = due_jobs(&service, now);
+            let (worker, input) = std::sync::mpsc::sync_channel(1);
+            assert!(dispatch(&mut service, &worker, &mut due));
+            let job = input.try_recv().unwrap();
+            assert!(job.ids.is_empty());
+            let generation = job.capture_generation.unwrap();
+            let stamp = platform::boottime_ms();
+            publish_samples(
+                &mut service,
+                Finished {
+                    detail_started: None,
+                    user: job.user,
+                    inputs: job.inputs,
+                    samples: vec![],
+                    foreground: job.foreground,
+                    capture: Some((
+                        generation,
+                        FpsKernelCandidates {
+                            fpsgo: fps_status(
+                                "mtk.fpsgo",
+                                w::Quality::Unavailable,
+                                "No foreground",
+                                stamp,
+                            ),
+                            panel: fps_status("panel:node", w::Quality::Valid, "Panel", stamp),
+                        },
+                    )),
+                },
+                now,
+            );
+            assert!(!service.users[&0].samples.contains_key("fps"));
+        }
+        let stop = capture_action(w::FpsCaptureAction::FpsCaptureStop);
+        assert!(matches!(
+            exchange(&mut clients[0], 11, stop).await.body,
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.points.len() == 1
+                && snapshot.points[0].candidates.len() == 5 && snapshot.points[0].selected.is_none()
+        ));
+        assert!(matches!(
+            exchange(&mut clients[0], 12, get).await.body,
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.points.len() == 1
+        ));
+        let app_key = {
+            let service = shared.lock().await;
+            *service
+                .peers
+                .iter()
+                .find(|(_, peer)| !peer.system_ui && peer.user == 0)
+                .unwrap()
+                .0
+        };
+        let detailed = w::Request {
+            body: Some(capture_action(w::FpsCaptureAction::FpsCaptureStartDetailed)),
+            capture_options: Some(w::CaptureOptions {
+                duration_seconds: 180,
+                content: w::CaptureContent::CaptureHardwareOnly as i32,
+            }),
+            ..Default::default()
+        };
+        let blocked = dir.join("timeline-0-detail.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let failed = handle(app_key, detailed.clone(), &shared).await;
+        assert!(
+            matches!(failed.body, Some(response::Body::Error(w::Failure { code, .. })) if code == "STORAGE")
+        );
+        let previous = shared.lock().await.users[&0].capture.page(0);
+        assert!(!previous.active && !previous.detailed && previous.points.len() == 1);
+        std::fs::remove_dir(blocked).unwrap();
+        let configured = handle(app_key, detailed, &shared).await;
+        assert!(
+            matches!(configured.body, Some(response::Body::FpsCapture(snapshot))
+            if snapshot.active && snapshot.detailed && snapshot.content() == w::CaptureContent::CaptureHardwareOnly
+                && snapshot.deadline_boottime_ms - snapshot.started_boottime_ms == 180_000)
+        );
+        {
+            let mut service = shared.lock().await;
+            let jobs = due_jobs(&service, Instant::now());
+            assert!(jobs.iter().any(|job| job.user == 0 && !job.ids.is_empty()));
+            assert!(jobs.iter().all(|job| job.capture_generation.is_none()));
+            let current = &service.users[&0];
+            let started = current.capture.started();
+            let inputs = (&current.config).into();
+            publish_samples(
+                &mut service,
+                Finished {
+                    user: 0,
+                    inputs,
+                    samples: vec![fps_status(
+                        "panel:node",
+                        w::Quality::Valid,
+                        "Panel",
+                        platform::boottime_ms(),
+                    )],
+                    foreground: None,
+                    capture: None,
+                    detail_started: Some(started),
+                },
+                Instant::now(),
+            );
+            assert_eq!(service.users[&0].timeline.next_detail, 0);
+            let inputs = (&service.users[&0].config).into();
+            publish_samples(
+                &mut service,
+                Finished {
+                    user: 0,
+                    inputs,
+                    samples: vec![w::Sample {
+                        metric_id: "cpu".into(),
+                        ..Default::default()
+                    }],
+                    foreground: None,
+                    capture: None,
+                    detail_started: Some(started),
+                },
+                Instant::now(),
+            );
+            assert!(service.users[&0].timeline.next_detail > 0);
+            let deadline = service.users[&0].capture.deadline(platform::boottime_ms());
+            service.expire_captures(deadline);
+            assert!(!service.users[&0].capture.snapshot().active);
+        }
+        assert!(matches!(
+            exchange(&mut clients[0], 13, capture_action(w::FpsCaptureAction::FpsCaptureGet)).await.body,
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.detailed
+        ));
+        let timeline = std::fs::read_to_string(dir.join("timeline-0-detail.jsonl")).unwrap();
+        assert!(
+            timeline.contains("\"kind\":\"recording_stopped\"")
+                && timeline.contains("\"reason\":\"deadline\"")
+        );
         assert!(matches!(
             exchange(
                 &mut clients[2],
                 2,
-                request::Body::HostReport(w::HostReport::default())
+                request::Body::HostReport(w::HostReport {
+                    attached: true,
+                    fps: Some(w::Sample {
+                        metric_id: "fps".into(),
+                        unit: "fps".into(),
+                        quality: w::Quality::Valid as i32,
+                        source: "unexpected.fps.source".into(),
+                        value: 120.0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
             )
             .await
             .body,
-            Some(response::Body::HostReport(_))
+            Some(response::Body::HostReport(report)) if report.attached
+                && report.fps.as_ref().is_some_and(|fps| fps.quality == w::Quality::Error as i32)
         ));
         // UID 1000 alone does not grant host rights; a vendor SystemUI can have
         // a normal application UID, including in secondary Android users.
@@ -1015,7 +1667,7 @@ mod tests {
             Some(response::Body::HostReport(_))
         ));
         let mut config = stari_core::default_config();
-        config.offset_x_dp = 23;
+        config.portrait_profile.as_mut().unwrap().offset_x_dp = 23;
         let saved = exchange(
             &mut clients[1],
             2,
@@ -1034,7 +1686,16 @@ mod tests {
             panic!("Expected state")
         };
         assert_eq!(primary.revision, 0);
-        assert_eq!(primary.config.unwrap().offset_x_dp, 0);
+        assert!(primary.host_report.is_some_and(|report| report.attached));
+        assert_eq!(
+            primary
+                .config
+                .unwrap()
+                .portrait_profile
+                .unwrap()
+                .offset_x_dp,
+            -5
+        );
         assert_eq!(Store(dir.clone()).load(10).unwrap().0, 1);
 
         let mut profile = stari_core::default_config().portrait_profile.unwrap();
@@ -1077,6 +1738,7 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
+        drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1086,7 +1748,6 @@ mod tests {
             request::Body::GetState(true),
             request::Body::Hello(w::Hello {
                 protocol_version: 99,
-                ..Default::default()
             }),
         ] {
             let dir = std::env::temp_dir().join("stari-invalid-no-persistence");
@@ -1099,6 +1760,8 @@ mod tests {
                 &w::Request {
                     id: 1,
                     expected_revision: None,
+                    capture_options: None,
+                    capture_cursor: None,
                     body: Some(body),
                 },
             )

@@ -7,7 +7,7 @@ mod config;
 mod readers;
 
 pub use config::{
-    default_config, export_config, import_config, metric_ids, migrate_landscape_only,
-    validate_config,
+    CONFIG_SCHEMA_VERSION, DEFAULT_INTERVAL_MS, default_config, export_config, import_config,
+    metric_ids, validate_config, validate_display_profile,
 };
-pub use readers::Collector;
+pub use readers::{Collector, ReaderGroup, boottime_ms};

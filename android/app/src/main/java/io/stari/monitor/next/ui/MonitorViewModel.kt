@@ -1,36 +1,107 @@
 package io.stari.monitor.next.ui
 
 import android.app.Application
+import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.stari.monitor.next.BuildConfig
+import io.stari.monitor.next.data.BackendException
 import io.stari.monitor.next.data.MonitorRepository
+import io.stari.monitor.next.diagnostics.AppTimeline
 import io.stari.monitor.next.diagnostics.DiagnosticBundle
 import io.stari.monitor.next.diagnostics.DiagnosticLog
+import io.stari.monitor.next.diagnostics.DiagnosticSnapshot
+import io.stari.monitor.next.diagnostics.RecordingSettings
+import io.stari.monitor.next.diagnostics.SystemUiModule
+import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
+import io.stari.monitor.next.diagnostics.confirmsReload
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.root.RootBackendManager
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.io.File
+import java.time.LocalDate
+import java.util.UUID
+import org.json.JSONException
+import org.json.JSONObject
+
+internal data class LocalSettings(val appearance: AppAppearance, val home: HomeLayout)
+
+internal data class BackupDialogState(
+    val action: BackupAction,
+    val imported: AppBackup? = null,
+    val saving: Boolean = false,
+    val failure: String? = null,
+)
+
+internal data class BackupExport(val name: String, val text: String)
+
+private const val MAX_BACKUP_BYTES = 128 * 1024
 
 class MonitorViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = MonitorRepository(viewModelScope, application)
     val state = repository.state
     val connection = repository.connection
+    private val _releaseUpdate = MutableStateFlow<ReleaseUpdate?>(null)
+    internal val releaseUpdate = _releaseUpdate.asStateFlow()
+    private var checkedForUpdate = false
+    private val _checkingUpdate = MutableStateFlow(false)
+    internal val checkingUpdate = _checkingUpdate.asStateFlow()
+    private var showUpdateResult = false
+    private val _manualUpdate = MutableStateFlow<ReleaseUpdate?>(null)
+    internal val manualUpdate = _manualUpdate.asStateFlow()
     private val changes = Channel<suspend () -> Unit>(Channel.BUFFERED)
+    private val appearancePreferences = application.getSharedPreferences("appearance", 0)
+    private val _localSettings = MutableStateFlow(LocalSettings(
+        readLocalSettings("options", AppAppearance::fromJson) ?: AppAppearance(),
+        readLocalSettings("home", HomeLayout::fromJson) ?: HomeLayout(),
+    ))
+    internal val localSettings = _localSettings.asStateFlow()
+    private val _backupDialog = MutableStateFlow<BackupDialogState?>(null)
+    internal val backupDialog = _backupDialog.asStateFlow()
+    private val _readingBackup = MutableStateFlow(false)
+    internal val readingBackup = _readingBackup.asStateFlow()
+    private val _backupExport = MutableStateFlow<BackupExport?>(null)
+    internal val backupExport = _backupExport.asStateFlow()
+    private var pendingBackup: String? = null
     private val _diagnosticBusy = MutableStateFlow(false)
     val diagnosticBusy = _diagnosticBusy.asStateFlow()
+    internal data class DiagnosticDelivery(val archive: File, val share: Boolean)
+    private val _diagnosticDelivery = MutableStateFlow<DiagnosticDelivery?>(null)
+    internal val diagnosticDelivery = _diagnosticDelivery.asStateFlow()
+    private val _fpsCaptureBusy = MutableStateFlow(false)
+    val fpsCaptureBusy = _fpsCaptureBusy.asStateFlow()
+    private val diagnosticPreferences = application.getSharedPreferences("diagnostic", 0)
+    private val _recordingSettings = MutableStateFlow(RecordingSettings.read(diagnosticPreferences))
+    internal val recordingSettings = _recordingSettings.asStateFlow()
+    private val _diagnosticMetrics = MutableStateFlow(
+        diagnosticPreferences.getStringSet("visible_metrics", emptySet()).orEmpty().intersect(Metrics.diagnosticIds)
+    )
+    internal val diagnosticMetrics = _diagnosticMetrics.asStateFlow()
+
+    internal fun saveDiagnosticMetrics(metrics: Set<String>) {
+        val valid = metrics.intersect(Metrics.diagnosticIds)
+        diagnosticPreferences.edit { putStringSet("visible_metrics", valid) }
+        _diagnosticMetrics.value = valid
+    }
+
+    private val _incidentAt = MutableStateFlow(diagnosticPreferences.getLong("incident_at", 0L))
+    val incidentAt = _incidentAt.asStateFlow()
     val supportsPreview = Build.HARDWARE in setOf("ranchu", "goldfish") ||
         Build.PRODUCT.startsWith("sdk_gphone") || Build.FINGERPRINT.startsWith("generic/")
     private val _preview = MutableStateFlow<Monitor.Configuration?>(null)
@@ -41,19 +112,27 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private var layoutGeneration = 0L
     private var remotePreview = false
     private var previousPreview: Monitor.Configuration? = null
+    private val pendingMessages = Channel<String>(Channel.CONFLATED)
+    internal val operationMessages = pendingMessages.receiveAsFlow()
+    private val _systemUiModule = MutableStateFlow(SystemUiModuleStatus())
+    internal val systemUiModule = _systemUiModule.asStateFlow()
+    private val _reloadingMonitor = MutableStateFlow(false)
+    internal val reloadingMonitor = _reloadingMonitor.asStateFlow()
+    private val _restartingSystemUi = MutableStateFlow(false)
+    internal val restartingSystemUi = _restartingSystemUi.asStateFlow()
+    private val _reloadRecoveryPid = MutableStateFlow<Int?>(null)
+    internal val reloadRecoveryPid = _reloadRecoveryPid.asStateFlow()
     private val defaults by lazy {
         getApplication<Application>().assets.open("preview-state.pb").use {
             Monitor.Response.parseFrom(it).state.config
         }
     }
     var pendingDiagnostic: File? = null
-    var pendingBackup: String? = null
 
     init {
         viewModelScope.launch {
             for (layout in pendingLayout) {
                 try { repository.sendLayoutPreview(layout) }
-                catch (_: TimeoutCancellationException) { }
                 catch (e: CancellationException) { throw e }
                 catch (_: IOException) { } // The final save reports connection and validation failures.
                 delay(24)
@@ -62,18 +141,59 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             for (action in changes) {
                 try { action() }
-                catch (e: TimeoutCancellationException) { repository.notice("等待后端连接超时，请检查模块状态") }
                 catch (e: CancellationException) { throw e }
-                catch (e: Exception) { DiagnosticLog.error("app", "Operation failed", e); repository.notice(e.message ?: "操作失败") }
+                catch (e: Exception) { DiagnosticLog.error("app", "Operation failed", e); showError(e.message ?: "操作失败") }
             }
         }
     }
 
     fun start() = repository.start()
+
+    private fun <T> readLocalSettings(key: String, decode: (JSONObject) -> T): T? =
+        appearancePreferences.getString(key, null)?.let { runCatching { decode(JSONObject(it)) }.getOrNull() }
+
+    internal fun saveLocal(options: AppAppearance?, home: HomeLayout?) {
+        if (options == null && home == null) return
+        appearancePreferences.edit {
+            options?.let { putString("options", it.toJson().toString()) }
+            home?.let { putString("home", it.toJson().toString()) }
+        }
+        val current = _localSettings.value
+        _localSettings.value = LocalSettings(options ?: current.appearance, home ?: current.home)
+    }
+    internal fun checkForUpdate(manual: Boolean = false) {
+        if (manual) showUpdateResult = true
+        if (_checkingUpdate.value || (!manual && checkedForUpdate)) return
+        _checkingUpdate.value = true
+        viewModelScope.launch {
+            try {
+                val update = withContext(Dispatchers.IO) { readReleaseUpdate() }
+                checkedForUpdate = true
+                _releaseUpdate.value = update
+                if (showUpdateResult) {
+                    if (update != null) _manualUpdate.value = update
+                    else pendingMessages.trySend("当前已是最新版本")
+                }
+            } catch (_: IOException) {
+                if (showUpdateResult) showError("检查更新失败，请稍后重试")
+            } catch (_: JSONException) {
+                if (showUpdateResult) showError("检查更新失败，请稍后重试")
+            } finally {
+                showUpdateResult = false
+                _checkingUpdate.value = false
+            }
+        }
+    }
+
+    internal fun dismissManualUpdate() {
+        _manualUpdate.value = null
+    }
     fun stop() { cancelLayoutPreview(); repository.stop() }
-    fun showDashboard(show: Boolean) = repository.dashboardVisible(show)
-    fun clearNotice() = repository.notice(null)
-    fun notice(message: String) = repository.notice(message)
+    internal fun setVisibleReadings(home: Set<String>, diagnostics: Boolean, diagnosticMetrics: Set<String>) =
+        repository.setVisibleReadings(home, diagnostics, diagnosticMetrics)
+    internal fun showError(message: String) {
+        pendingMessages.trySend(message)
+    }
     fun setPreview(enabled: Boolean) {
         if (!supportsPreview || (_preview.value != null) == enabled) return
         cancelLayoutPreview()
@@ -85,18 +205,170 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     }
     fun refresh() = enqueue { repository.refresh() }
     fun retry() = repository.retry()
-    fun diagnostics(ready: (File) -> Unit) {
-        if (_diagnosticBusy.value) return
-        _diagnosticBusy.value = true
-        val capturedState = state.value
-        val capturedConnection = connection.value
+
+    internal suspend fun observeSystemUiModule() {
+        SystemUiModule.observeStatus(getApplication()).collect(::updateSystemUiModule)
+    }
+
+    private fun updateSystemUiModule(status: SystemUiModuleStatus) {
+        _systemUiModule.value = status
+        if (status.pid != null && status.pid != _reloadRecoveryPid.value) {
+            _reloadRecoveryPid.value = null
+        }
+    }
+
+    internal fun reloadMonitor() {
+        val backend = state.value.snapshot ?: return
+        if (_reloadingMonitor.value || _restartingSystemUi.value || _reloadRecoveryPid.value != null ||
+            !_systemUiModule.value.canReload || !connection.value.connected ||
+            backend.backendVersion != BuildConfig.VERSION_NAME || backend.sessionId.isBlank() || !backend.hasConfig()
+        ) return
+        _reloadingMonitor.value = true
+        viewModelScope.launch {
+            val token = UUID.randomUUID().toString()
+            val requestedAt = SystemClock.elapsedRealtime()
+            var requestedPid: Int? = null
+            try {
+                val confirmed = withTimeoutOrNull(20_000) {
+                    SystemUiModule.reload(
+                        getApplication(), token,
+                        checkBackend = {
+                            connection.value.connected && state.value.snapshot?.sessionId == backend.sessionId
+                        },
+                        onRequest = { requestedPid = it },
+                    )
+                    combine(state, connection) { current, root ->
+                        root.connected && current.snapshot?.let {
+                            confirmsReload(it, current.host, backend.sessionId, token, requestedAt, SystemClock.elapsedRealtime())
+                        } == true
+                    }.first { it }
+                }
+                if (confirmed == null) throw IOException("等待新版监视器确认超时")
+                pendingMessages.trySend("监视器已重新加载")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _reloadRecoveryPid.value = requestedPid
+                DiagnosticLog.error("xposed-service", "Monitor reload failed", error)
+                val message = error.message ?: "监视器重新加载失败"
+                showError(if (requestedPid == null) message else "$message，可重启 SystemUI 恢复")
+            } finally {
+                _reloadingMonitor.value = false
+            }
+        }
+    }
+    fun markIncident(description: String, wall: Long, boot: Long) {
+        val text = description.trim()
+        if (text.isEmpty()) return
+        diagnosticPreferences.edit {
+            putLong("incident_at", wall)
+            putString("incident_description", text)
+        }
+        _incidentAt.value = wall
+        AppTimeline.record(wall, boot, "incident", text, failure = false)
+    }
+
+    internal fun setFpsCapture(detailed: Boolean, settings: RecordingSettings?) {
+        if (_fpsCaptureBusy.value) return
+        _fpsCaptureBusy.value = true
         viewModelScope.launch {
             try {
-                val archive = withContext(Dispatchers.IO) { DiagnosticBundle.create(getApplication(), capturedState, capturedConnection) }
-                ready(archive)
+                settings?.let {
+                    it.save(diagnosticPreferences)
+                    _recordingSettings.value = it
+                }
+                val action = when {
+                    settings == null -> Monitor.FpsCaptureAction.FPS_CAPTURE_STOP
+                    detailed -> Monitor.FpsCaptureAction.FPS_CAPTURE_START_DETAILED
+                    else -> Monitor.FpsCaptureAction.FPS_CAPTURE_START
+                }
+                val result = repository.fpsCapture(action, settings?.options(detailed))
+                DiagnosticLog.event("capture", "active=${result.active} detailed=${result.detailed}")
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { DiagnosticLog.error("diagnostic", "Export failed", error); notice(error.message ?: "日志导出失败") }
+            catch (error: Exception) {
+                DiagnosticLog.error("capture", "Recording request failed", error)
+                showError(when (error) {
+                    is BackendException -> when (error.code) {
+                        "STORAGE" -> "详细记录未开始。已有记录仍可导出，请检查剩余存储空间后重试。"
+                        else -> error.message
+                    }
+                    is IOException -> "记录状态待确认。请刷新状态，连接断开时等重连后再查看。"
+                    else -> "记录操作失败"
+                })
+            } finally { _fpsCaptureBusy.value = false }
+        }
+    }
+
+    internal fun copyDiagnosticSummary(onCopy: (String) -> Unit) {
+        viewModelScope.launch {
+            val module = SystemUiModule.status(getApplication())
+            val snapshot = DiagnosticSnapshot(state.value, connection.value, SystemClock.elapsedRealtime(), _preview.value != null)
+            onCopy(snapshot.summary("${Build.MODEL} · Android ${Build.VERSION.RELEASE}", module.label))
+        }
+    }
+
+    internal fun diagnostics(share: Boolean) {
+        if (_diagnosticBusy.value || _diagnosticDelivery.value != null || pendingDiagnostic != null) return
+        _diagnosticBusy.value = true
+        viewModelScope.launch {
+            try {
+                val refreshFailure = if (connection.value.connected) {
+                    try {
+                        repository.refresh()
+                        null
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        DiagnosticLog.error("diagnostic", "State refresh failed", error)
+                        error.message ?: error.javaClass.simpleName
+                    }
+                } else null
+                val capturedState = state.value
+                val capturedConnection = connection.value
+                val previewEnabled = _preview.value != null
+                var captureFailure: String? = null
+                val capture = if (capturedConnection.connected) {
+                    try { repository.fpsCapture(Monitor.FpsCaptureAction.FPS_CAPTURE_GET) }
+                    catch (error: CancellationException) { throw error }
+                    catch (error: Exception) {
+                        captureFailure = error.message ?: error.javaClass.simpleName
+                        null
+                    }
+                } else null
+                val marker = _incidentAt.value
+                val description = diagnosticPreferences.getString("incident_description", "").orEmpty()
+                val moduleStatus = SystemUiModule.status(getApplication()).label
+                val archive = withContext(Dispatchers.IO) {
+                    DiagnosticBundle.create(getApplication(), capturedState, capturedConnection, previewEnabled,
+                        refreshFailure, capture, captureFailure, incidentAt = marker, incidentDescription = description,
+                        moduleStatus = moduleStatus)
+                }
+                _diagnosticDelivery.value = DiagnosticDelivery(archive, share)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { DiagnosticLog.error("diagnostic", "Export failed", error); showError(error.message ?: "日志导出失败") }
             finally { _diagnosticBusy.value = false }
+        }
+    }
+
+    internal fun takeDiagnosticDelivery(delivery: DiagnosticDelivery): Boolean =
+        _diagnosticDelivery.compareAndSet(delivery, null)
+
+    internal fun saveDiagnostic(uri: Uri, archive: File?) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (archive?.isFile != true) throw IOException("日志文件已失效，请重新导出")
+                    val resolver = getApplication<Application>().contentResolver
+                    val output = resolver.openOutputStream(uri, "wt") ?: throw IOException("无法写入所选位置")
+                    output.use { destination -> archive.inputStream().use { it.copyTo(destination) } }
+                }
+                DiagnosticLog.event("diagnostic", "export saved")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                DiagnosticLog.error("diagnostic", "export failed", error)
+                showError(error.message ?: "导出失败")
+            }
         }
     }
     fun change(transform: Monitor.Configuration.Builder.() -> Unit) {
@@ -107,6 +379,14 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     fun changeItem(id: String, transform: Monitor.Item.Builder.() -> Unit) = change {
         val index = itemsList.indexOfFirst { it.id == id }
         if (index >= 0) setItems(index, getItems(index).toBuilder().apply(transform))
+    }
+    fun changeRefreshIntervals(intervalMs: Int) = change {
+        for (index in 0 until itemsCount) {
+            val item = getItems(index)
+            if (item.id != "time" && item.id != "date" && item.intervalMs != intervalMs) {
+                setItems(index, item.toBuilder().setIntervalMs(intervalMs))
+            }
+        }
     }
     fun changeProfile(landscape: Boolean, transform: Monitor.DisplayProfile.Builder.() -> Unit) = change {
         applyProfileEdit(landscape, transform)
@@ -139,7 +419,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         }
         val generation = layoutGeneration
         val clearWhenDone = { if (generation == layoutGeneration) cancelLayoutPreview() }
-        enqueue(onRejected = clearWhenDone) {
+        enqueue(onRejected = { message -> clearWhenDone(); showError(message) }) {
             try { repository.update { it.toBuilder().apply { applyProfileEdit(landscape, transform) }.build() } }
             finally { clearWhenDone() }
         }
@@ -155,10 +435,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     }
     fun copyProfile(landscape: Boolean) = change { DisplayProfiles.copyFromOther(this, landscape) }
     fun changeProfileItem(landscape: Boolean, id: String, transform: Monitor.ItemLayout.Builder.() -> Unit) =
-        changeProfile(landscape) {
-            val index = itemsList.indexOfFirst { it.id == id }
-            if (index >= 0) setItems(index, getItems(index).toBuilder().apply(transform).build())
-        }
+        changeProfile(landscape) { DisplayProfiles.editItem(this, id, transform) }
     fun reorderProfile(landscape: Boolean, ids: List<String>, settled: () -> Unit) {
         fun reorder(config: Monitor.Configuration): Monitor.Configuration {
             val profile = DisplayProfiles.stored(config, landscape).toBuilder()
@@ -171,7 +448,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         if (local != null) {
             _preview.value = reorder(local)
             settled()
-        } else enqueue(onRejected = settled) {
+        } else enqueue(onRejected = { message -> settled(); showError(message) }) {
             try {
                 repository.update(::reorder)
             } finally {
@@ -185,39 +462,166 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     }
     fun resetProfileItem(landscape: Boolean, id: String) = change {
         val config = build()
-        if (id == "gpu") setGpuBarColored(defaults.gpuBarColored)
+        when (id) {
+            "cpu" -> setCpuBarColored(defaults.cpuBarColored)
+            "gpu" -> setGpuBarColored(defaults.gpuBarColored)
+        }
         val index = itemsList.indexOfFirst { it.id == id }
         if (index >= 0) defaults.itemsList.firstOrNull { it.id == id }?.let { item ->
             setItems(index, getItems(index).toBuilder().setLabel(item.label).setLabelSp(item.labelSp)
                 .setValueSp(item.valueSp).setIntervalMs(item.intervalMs)
-                .setDecimals(item.decimals).setUnit(item.unit))
+                .setDecimals(item.decimals).setUnit(item.unit).apply {
+                    if (item.hasUnitSuffix()) setUnitSuffix(item.unitSuffix) else clearUnitSuffix()
+                    if (item.hasFrequencyUnitSuffix()) setFrequencyUnitSuffix(item.frequencyUnitSuffix)
+                    else clearFrequencyUnitSuffix()
+                })
         }
         val profileDefaults = DisplayProfiles.stored(defaults, landscape)
         val updated = DisplayProfiles.resetItem(DisplayProfiles.stored(config, landscape), profileDefaults, id)
         if (landscape) setLandscapeProfile(updated) else setPortraitProfile(updated)
     }
 
-    fun reset() {
-        if (_preview.value != null) _preview.value = defaults
-        else enqueue { repository.reset() }
+    fun restoreMonitorConfig() {
+        val observed = state.value.snapshot
+        enqueue { repository.restoreConfig(observed) }
     }
-    fun restartSystemUi() = enqueue {
-        withContext(Dispatchers.IO) { RootBackendManager.connect(getApplication(), false).restartSystemUi() }
-    }
-    fun importConfig(json: String) = enqueue {
-        if (withTimeoutOrNull(20_000) { connection.first { it.connected } } == null) {
-            throw IOException("连接超时，请检查 Root 授权后重试")
+    fun restartSystemUi() {
+        if (_reloadingMonitor.value || _restartingSystemUi.value) return
+        _restartingSystemUi.value = true
+        val previousPid = _systemUiModule.value.pid
+        viewModelScope.launch {
+            try {
+                val restarted = withContext(Dispatchers.IO) {
+                    RootBackendManager.connect(getApplication(), false).restartSystemUi()
+                }
+                if (!restarted) throw IOException("未找到可重启的 SystemUI 进程")
+                if (previousPid == null) {
+                    delay(1_000)
+                } else {
+                    withTimeoutOrNull(6_000) {
+                        systemUiModule.first { it.pid != null && it.pid != previousPid }
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                DiagnosticLog.error("systemui-restart", "Restart failed", error)
+                showError(error.message ?: "重启 SystemUI 失败")
+            } finally {
+                _restartingSystemUi.value = false
+            }
         }
-        repository.importConfig(json)
     }
-    fun exportConfig(write: suspend (String) -> Unit) = enqueue {
-        write(repository.exportConfig())
-    }
-    private fun enqueue(onRejected: () -> Unit = {}, action: suspend () -> Unit) {
-        if (changes.trySend(action).isFailure) {
-            onRejected()
-            repository.notice("操作过于频繁，请稍后重试")
+    internal fun showBackup(action: BackupAction) {
+        if (!_readingBackup.value && _backupDialog.value == null && _backupExport.value == null && pendingBackup == null) {
+            _backupDialog.value = BackupDialogState(action)
         }
+    }
+
+    internal fun dismissBackup() {
+        if (_backupDialog.value?.saving != true) _backupDialog.value = null
+    }
+
+    internal fun readBackup(uri: Uri) {
+        if (_readingBackup.value || _backupDialog.value != null) return
+        _readingBackup.value = true
+        viewModelScope.launch {
+            try {
+                val backup = withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    val bytes = resolver.openInputStream(uri)?.use { it.readNBytes(MAX_BACKUP_BYTES + 1) }
+                        ?: throw IOException("无法读取备份")
+                    if (bytes.size > MAX_BACKUP_BYTES) throw IOException("备份超过 128 KiB 限制")
+                    AppBackup.decode(bytes.toString(Charsets.UTF_8))
+                }
+                _backupDialog.value = BackupDialogState(BackupAction.IMPORT, backup)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                DiagnosticLog.error("backup", "Settings backup could not be read", error)
+                showError(if (error is JSONException) "备份文件格式无效" else error.message ?: "无法读取备份")
+            } finally {
+                _readingBackup.value = false
+            }
+        }
+    }
+
+    internal fun confirmBackup(selection: Set<BackupSection>) {
+        val dialog = _backupDialog.value ?: return
+        if (dialog.saving || selection.isEmpty()) return
+        val includesMonitor = BackupSection.MONITOR in selection
+        val observed = state.value.snapshot
+        val local = _localSettings.value
+        _backupDialog.value = dialog.copy(saving = true, failure = null)
+        fun fail(message: String) {
+            _backupDialog.value = dialog.copy(failure = message)
+        }
+        enqueue(onRejected = ::fail) {
+            try {
+                val backup = when (dialog.action) {
+                    BackupAction.EXPORT -> AppBackup(
+                        appearance = local.appearance.takeIf { BackupSection.APPEARANCE in selection },
+                        home = local.home.takeIf { BackupSection.HOME in selection },
+                        monitor = if (includesMonitor) repository.exportConfig() else null,
+                    )
+                    BackupAction.IMPORT -> checkNotNull(dialog.imported).also {
+                        if (includesMonitor) repository.importConfig(checkNotNull(it.monitor), observed)
+                    }
+                    BackupAction.RESET -> {
+                        if (includesMonitor) {
+                            if (_preview.value != null) _preview.value = defaults
+                            else repository.reset(observed)
+                        }
+                        AppBackup(appearance = AppAppearance(), home = HomeLayout())
+                    }
+                }
+                if (dialog.action == BackupAction.EXPORT) {
+                    _backupExport.value = BackupExport("starim-rs-${LocalDate.now()}.json", backup.encode())
+                } else {
+                    saveLocal(backup.appearance.takeIf { BackupSection.APPEARANCE in selection },
+                        backup.home.takeIf { BackupSection.HOME in selection })
+                    DiagnosticLog.event("backup", "${dialog.action.name.lowercase()} saved")
+                }
+                _backupDialog.value = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                DiagnosticLog.error("backup", "${dialog.action} failed", error)
+                fail(error.message ?: "设置备份操作失败")
+            }
+        }
+    }
+
+    internal fun beginBackupSave(export: BackupExport): Boolean {
+        if (!_backupExport.compareAndSet(export, null)) return false
+        pendingBackup = export.text
+        return true
+    }
+
+    internal fun finishBackupSave(uri: Uri?) {
+        val backup = pendingBackup
+        pendingBackup = null
+        if (uri == null) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (backup == null) throw IOException("备份内容已失效，请重新导出")
+                    val resolver = getApplication<Application>().contentResolver
+                    val writer = resolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)
+                        ?: throw IOException("无法写入所选位置")
+                    writer.use { it.write(backup) }
+                }
+                DiagnosticLog.event("backup", "export saved")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                DiagnosticLog.error("backup", "export failed", error)
+                showError(error.message ?: "导出失败")
+            }
+        }
+    }
+    private fun enqueue(onRejected: (String) -> Unit = ::showError, action: suspend () -> Unit) {
+        if (changes.trySend(action).isFailure) onRejected("操作过于频繁，请稍后重试")
     }
     override fun onCleared() { repository.stop() }
 }

@@ -17,18 +17,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Binder-authenticated anonymous stream. FD shutdown interrupts blocking reads and writes. */
 public final class BackendChannel implements Closeable {
     private final ParcelFileDescriptor socket;
+    private final IRootBackend backend;
     private final InputStream input;
     private final OutputStream output;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private BackendChannel(ParcelFileDescriptor socket) throws IOException {
+    private BackendChannel(ParcelFileDescriptor socket, IRootBackend backend) throws IOException {
         this.socket = socket;
+        this.backend = backend;
         input = new ParcelFileDescriptor.AutoCloseInputStream(socket);
         try { output = new ParcelFileDescriptor.AutoCloseOutputStream(ParcelFileDescriptor.dup(socket.getFileDescriptor())); }
         catch (IOException error) { input.close(); throw error; }
     }
     public InputStream getInputStream() { return input; }
     public OutputStream getOutputStream() { return output; }
+    public IRootBackend getBackend() { return backend; }
 
     public static BackendChannel open(Context context, boolean interactive) throws IOException {
         if (Looper.myLooper() == Looper.getMainLooper()) throw new IOException("连接必须在后台执行");
@@ -48,10 +51,12 @@ public final class BackendChannel implements Closeable {
             ParcelFileDescriptor[] pair = ParcelFileDescriptor.createSocketPair();
             try {
                 if (!backend.openSession(pair[1])) throw new IOException("后端连接数已满");
-                return new BackendChannel(pair[0]);
+                return new BackendChannel(pair[0], backend);
             } catch (Exception error) {
                 pair[0].close(); throw error;
             } finally { pair[1].close(); }
+        } catch (IOException error) {
+            throw error;
         } catch (Exception error) {
             throw new IOException(error.getMessage() == null ? "后端连接失败" : error.getMessage(), error);
         }

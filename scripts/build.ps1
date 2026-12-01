@@ -1,12 +1,29 @@
 param(
     [string]$AndroidSdk = $env:ANDROID_HOME,
-    [string]$AndroidNdk = $env:ANDROID_NDK_HOME
+    [string]$AndroidNdk = $env:ANDROID_NDK_HOME,
+    [string]$Tag
 )
 $ErrorActionPreference = 'Stop'
 $projectPath = Split-Path $PSScriptRoot -Parent
 $androidPath = Join-Path $projectPath 'android'
+$previousEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $projectPath
 try {
+    $rustFlags = @(
+        if ($null -ne $previousEncodedRustFlags) {
+            $previousEncodedRustFlags -split [char]0x1f
+        } elseif ($env:RUSTFLAGS) {
+            $env:RUSTFLAGS.Trim() -split '\s+'
+        }
+    )
+    $sourceRoots = @($env:USERPROFILE, $env:CARGO_HOME, $env:RUSTUP_HOME, $projectPath) |
+        Where-Object { $_ } | Select-Object -Unique
+    foreach ($sourceRoot in $sourceRoots) {
+        $sourceRoot = [System.IO.Path]::GetFullPath($sourceRoot, $projectPath)
+        $rustFlags += "--remap-path-prefix=$sourceRoot=/build"
+        $rustFlags += "--remap-path-prefix=$($sourceRoot.Replace('\', '/'))=/build"
+    }
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
     if (-not $AndroidSdk) { $AndroidSdk = $env:ANDROID_SDK_ROOT }
     if ($AndroidSdk) { $env:ANDROID_HOME = $AndroidSdk }
     if (-not $AndroidNdk -and $AndroidSdk) {
@@ -20,7 +37,7 @@ try {
         -not (Select-String -LiteralPath $ndkProperties -Pattern '^Pkg\.Revision\s*=\s*30\.0\.16248370\s*$' -Quiet)) {
         throw "Expected NDK 30.0.16248370 at $AndroidNdk. Set ANDROID_NDK_HOME or pass -AndroidNdk."
     }
-    $linkerPath = Join-Path $AndroidNdk 'toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android29-clang.cmd'
+    $linkerPath = Join-Path $AndroidNdk 'toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android33-clang.cmd'
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = (Resolve-Path -LiteralPath $linkerPath).Path
     Write-Host "Using shared NDK: $AndroidNdk"
     python scripts/bootstrap.py
@@ -42,9 +59,18 @@ try {
     Copy-Item -LiteralPath 'target/aarch64-linux-android/release/libstari_backend.so' -Destination $jniDirectory
     Push-Location $androidPath
     try {
-        & ./gradlew.bat :app:assembleRelease :app:lintRelease :app:testDebugUnitTest --console=plain
-        if ($LASTEXITCODE) { throw 'Android checks failed' }
+        $gradleOptions = @('--console=plain', '--no-daemon', '--max-workers=1', '--no-parallel')
+        $kotlinInProcess = '-Pkotlin.compiler.execution.strategy=in-process'
+        & ./gradlew.bat :app:assembleRelease @gradleOptions $kotlinInProcess
+        if ($LASTEXITCODE) { throw 'Android release build failed' }
+        & ./gradlew.bat :app:testDebugUnitTest @gradleOptions $kotlinInProcess
+        if ($LASTEXITCODE) { throw 'Android unit tests failed' }
+        & ./gradlew.bat :app:lintRelease @gradleOptions
+        if ($LASTEXITCODE) { throw 'Android lint failed' }
     } finally { Pop-Location }
-    python scripts/package.py
+    if ($Tag) { python scripts/package.py --tag $Tag } else { python scripts/package.py }
     if ($LASTEXITCODE) { throw 'Packaging verification failed' }
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustFlags
+    Pop-Location
+}

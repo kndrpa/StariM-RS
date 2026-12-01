@@ -19,15 +19,20 @@ pub async fn write<W: AsyncWrite + Unpin, T: Message>(
     output: &mut W,
     message: &T,
 ) -> io::Result<()> {
-    let bytes = message.encode_to_vec();
-    if bytes.is_empty() || bytes.len() > stari_protocol::MAX_FRAME {
+    let length = message.encoded_len();
+    if length == 0 || length > stari_protocol::MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "outgoing frame length",
         ));
     }
-    output.write_u32(bytes.len() as u32).await?;
-    output.write_all(&bytes).await?;
+    let prefix = (length as u32).to_be_bytes();
+    let mut frame = Vec::with_capacity(prefix.len() + length);
+    frame.extend_from_slice(&prefix);
+    message
+        .encode(&mut frame)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    output.write_all(&frame).await?;
     output.flush().await
 }
 
@@ -47,6 +52,8 @@ mod tests {
         let message = Request {
             id: 256,
             expected_revision: None,
+            capture_options: None,
+            capture_cursor: None,
             body: Some(request::Body::GetState(true)),
         };
         write(&mut a, &message).await.unwrap();

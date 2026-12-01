@@ -16,6 +16,24 @@ async fn main() -> io::Result<()> {
     let mut stdio = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--write-preview-state" => {
+                use prost::Message;
+                use stari_protocol::wire::{Response, State, response};
+
+                let path = args.next().ok_or_else(|| {
+                    io::Error::other("--write-preview-state requires an output file")
+                })?;
+                let response = Response {
+                    id: 1,
+                    body: Some(response::Body::State(State {
+                        protocol_version: stari_protocol::VERSION,
+                        session_id: "preview".into(),
+                        config: Some(stari_core::default_config()),
+                        ..Default::default()
+                    })),
+                };
+                return std::fs::write(path, response.encode_to_vec());
+            }
             "--version" => {
                 println!(
                     "stari-daemon {} protocol {}",
@@ -59,12 +77,8 @@ async fn main() -> io::Result<()> {
         let data = data.ok_or_else(|| io::Error::other("--data-dir is required with --stdio"))?;
         let store = storage::Store::initialize(data)?;
         let _lock = platform::Lock::acquire(&store.0.join("daemon.lock"))?;
-        let (worker, results, capabilities) = service::worker();
-        let service = Arc::new(Mutex::new(service::Service::new(
-            store,
-            capabilities.await.map_err(io::Error::other)?,
-        )));
-        tokio::spawn(service::schedule(service.clone(), worker, results));
+        let service = Arc::new(Mutex::new(service::Service::new(store, vec![])));
+        tokio::spawn(service::start_sampler(service.clone()));
         service::connect(tokio::io::stdin(), tokio::io::stdout(), 0, false, service).await;
         Ok(())
     }

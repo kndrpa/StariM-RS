@@ -34,6 +34,8 @@ impl Process {
         let bytes = w::Request {
             id,
             expected_revision: revision,
+            capture_options: None,
+            capture_cursor: None,
             body: Some(body),
         }
         .encode_to_vec();
@@ -62,9 +64,7 @@ impl Process {
         let response::Body::State(state) = self.request(
             1,
             request::Body::Hello(w::Hello {
-                protocol_version: 1,
-                client_name: "integration-test".into(),
-                client_version: "test".into(),
+                protocol_version: stari_protocol::VERSION,
             }),
         ) else {
             panic!("Hello rejected")
@@ -84,7 +84,7 @@ fn executable_restart_keeps_committed_settings_and_uses_new_session() {
     let path = std::env::temp_dir().join(format!("stari-process-{}", std::process::id()));
     let mut first = Process::start(&path);
     let state = first.hello();
-    assert_eq!(state.protocol_version, 1);
+    assert_eq!(state.protocol_version, stari_protocol::VERSION);
     assert_eq!(state.revision, 0);
     let preview = w::Response::decode(
         include_bytes!("../../../android/app/src/main/assets/preview-state.pb").as_slice(),
@@ -96,7 +96,7 @@ fn executable_restart_keeps_committed_settings_and_uses_new_session() {
     assert_eq!(state.config, preview.config);
     let session = state.session_id;
     let mut config = state.config.unwrap();
-    config.offset_y_dp = -37;
+    config.portrait_profile.as_mut().unwrap().offset_y_dp = -37;
     assert!(matches!(
         first.request(
             2,
@@ -134,10 +134,22 @@ fn import_and_reset_reject_missing_or_stale_revisions_without_writing() {
     // Explicit revision zero is valid, while an omitted revision is not.
     assert!(matches!(
         process.request_at(2, request::Body::ResetConfig(true), Some(0)),
+        response::Body::State(w::State { revision: 0, .. })
+    ));
+    let mut before_import = defaults.clone();
+    before_import.portrait_profile.as_mut().unwrap().offset_x_dp = 31;
+    assert!(matches!(
+        process.request(
+            8,
+            request::Body::SetConfig(w::ConfigChange {
+                expected_revision: 0,
+                config: Some(before_import.clone()),
+            })
+        ),
         response::Body::State(w::State { revision: 1, .. })
     ));
     let mut changed = defaults.clone();
-    changed.offset_x_dp = 53;
+    changed.portrait_profile.as_mut().unwrap().offset_x_dp = 53;
     let backup = stari_core::export_config(&changed).unwrap();
     for command in [
         request::Body::ResetConfig(true),
@@ -155,7 +167,7 @@ fn import_and_reset_reject_missing_or_stale_revisions_without_writing() {
                 panic!("State missing")
             };
             assert_eq!(state.revision, 1);
-            assert_eq!(state.config.unwrap(), defaults);
+            assert_eq!(state.config.unwrap(), before_import);
         }
     }
     assert!(matches!(
@@ -176,6 +188,76 @@ fn import_and_reset_reject_missing_or_stale_revisions_without_writing() {
         process.request_at(7, request::Body::ResetConfig(true), Some(2)),
         response::Body::State(w::State { revision: 3, config: Some(config), .. }) if config == defaults
     ));
+    drop(process);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn checkpoint_survives_normal_edits_restart_and_repeated_restore() {
+    let path =
+        std::env::temp_dir().join(format!("stari-checkpoint-process-{}", std::process::id()));
+    let mut process = Process::start(&path);
+    let initial = process.hello();
+    assert!(!initial.config_checkpoint_available);
+    assert!(
+        matches!(process.request_at(2, request::Body::RestoreConfig(true), Some(0)),
+        response::Body::Error(w::Failure { code, .. }) if code == "NO_CHECKPOINT")
+    );
+    let mut original = initial.config.unwrap();
+    original.portrait_profile.as_mut().unwrap().offset_x_dp = 15;
+    assert!(matches!(
+        process.request(
+            3,
+            request::Body::SetConfig(w::ConfigChange {
+                expected_revision: 0,
+                config: Some(original.clone()),
+            })
+        ),
+        response::Body::State(w::State { revision: 1, .. })
+    ));
+    let mut imported = original.clone();
+    imported.portrait_profile.as_mut().unwrap().offset_x_dp = 30;
+    let backup = stari_core::export_config(&imported).unwrap();
+    assert!(matches!(
+        process.request_at(4, request::Body::ImportConfig(backup), Some(1)),
+        response::Body::State(w::State {
+            revision: 2,
+            config_checkpoint_available: true,
+            ..
+        })
+    ));
+    imported.portrait_profile.as_mut().unwrap().offset_x_dp = 35;
+    assert!(matches!(
+        process.request(
+            5,
+            request::Body::SetConfig(w::ConfigChange {
+                expected_revision: 2,
+                config: Some(imported.clone()),
+            })
+        ),
+        response::Body::State(w::State {
+            revision: 3,
+            config_checkpoint_available: true,
+            ..
+        })
+    ));
+    assert!(
+        matches!(process.request_at(6, request::Body::RestoreConfig(true), Some(2)),
+        response::Body::Error(w::Failure { code, current_revision: 3, .. }) if code == "REVISION_CONFLICT")
+    );
+    drop(process);
+
+    let mut process = Process::start(&path);
+    assert!(process.hello().config_checkpoint_available);
+    assert!(
+        matches!(process.request_at(2, request::Body::RestoreConfig(true), Some(3)),
+        response::Body::State(w::State { revision: 4, config: Some(config), config_notice, .. })
+        if config == original && config_notice == "restored_checkpoint")
+    );
+    assert!(
+        matches!(process.request_at(3, request::Body::RestoreConfig(true), Some(4)),
+        response::Body::State(w::State { revision: 5, config: Some(config), .. }) if config == imported)
+    );
     drop(process);
     std::fs::remove_dir_all(path).unwrap();
 }

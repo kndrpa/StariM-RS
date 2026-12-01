@@ -5,6 +5,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.stari.monitor.next.protocol.Monitor
@@ -13,17 +14,15 @@ import kotlin.math.roundToInt
 @Composable
 internal fun AppPreviewStrip(
     config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int,
-    samples: Map<String, Monitor.Sample>, modifier: Modifier = Modifier
+    samples: State<Map<String, Monitor.Sample>>?, modifier: Modifier = Modifier
 ) {
     AndroidView(factory = ::PreviewSurface, modifier = modifier,
-        update = { it.render(config, profile, tint, samples) })
+        update = { it.render(config, profile, tint, samples?.value.orEmpty()) })
 }
 
 private class PreviewSurface(context: Context) : FrameLayout(context) {
     private val strip = MonitorStrip(context)
-    private var appliedConfig: Monitor.Configuration? = null
     private var appliedProfile: Monitor.DisplayProfile? = null
-    private var appliedTint: Int? = null
     private var showClock = false
     private val clockTick = Runnable { strip.updateClock(); scheduleClock() }
 
@@ -51,11 +50,9 @@ private class PreviewSurface(context: Context) : FrameLayout(context) {
     }
 
     fun render(config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int, samples: Map<String, Monitor.Sample>) {
-        if (appliedConfig != config || appliedProfile != profile) {
-            val density = resources.displayMetrics.density
-            strip.configure(config, profile)
-            strip.translationY = (profile.offsetYDp * density).roundToInt().toFloat()
-            appliedConfig = config
+        strip.configure(config, profile)
+        strip.translationY = (profile.offsetYDp * resources.displayMetrics.density).roundToInt().toFloat()
+        if (appliedProfile != profile) {
             appliedProfile = profile
             val clockVisible = profile.itemsList.any { it.enabled && (it.id == "time" || it.id == "date") }
             if (showClock != clockVisible) {
@@ -63,10 +60,7 @@ private class PreviewSurface(context: Context) : FrameLayout(context) {
                 scheduleClock()
             }
         }
-        if (appliedTint != tint) {
-            strip.tint(tint)
-            appliedTint = tint
-        }
+        strip.tint(tint)
         strip.update(samples, true)
     }
 }

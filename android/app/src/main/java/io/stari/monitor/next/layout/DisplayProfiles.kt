@@ -3,33 +3,29 @@ package io.stari.monitor.next.layout
 import io.stari.monitor.next.protocol.Monitor
 
 object DisplayProfiles {
-    @JvmStatic fun hasLabel(item: Monitor.Item): Boolean = item.label.isNotBlank()
+    fun labelText(item: Monitor.Item): String? = item.label.takeIf(String::isNotBlank)?.let { "$it:" }
 
-    val dashboardMetrics = setOf("cpu", "gpu", "ram", "swap", "battery_temperature", "battery_power")
-
-    @JvmStatic
-    fun sampledItems(profile: Monitor.DisplayProfile): Set<String> =
-        profile.itemsList.filter { item ->
-            item.enabled && when (item.id) {
+    fun sampledItems(profile: Monitor.DisplayProfile): Set<String> = buildSet {
+        for (item in profile.itemsList) {
+            if (!item.enabled) continue
+            val sampled = when (item.id) {
                 "time", "date" -> false
                 "cpu", "gpu" -> item.showBar || item.showUsage || item.showFrequency
                 else -> true
             }
-        }.mapTo(mutableSetOf()) { it.id }
-
-    @JvmStatic fun defaultRow(index: Int, legacySpacing: Boolean): Monitor.Row = Monitor.Row.newBuilder()
-        .setOffsetXDp(if (legacySpacing && index == 0) 4 else 0)
-        .setItemSpacingDp(if (legacySpacing) -6f else 6f).build()
-
-    @JvmStatic fun rowStyle(profile: Monitor.DisplayProfile, index: Int): Monitor.Row =
-        profile.rowsList.getOrNull(index) ?: defaultRow(index, profile.legacySpacing)
-
-    @JvmStatic fun rowLimit(profile: Monitor.DisplayProfile, index: Int): Int {
-        val row = profile.rowsList.getOrNull(index)
-        return (if (row != null && row.hasItemsPerRow()) row.itemsPerRow else profile.itemsPerRow).coerceIn(1, 13)
+            if (sampled) add(item.id)
+        }
     }
 
-    @JvmStatic fun displayRows(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<List<Monitor.ItemLayout>> {
+    private val defaultRow = Monitor.Row.newBuilder().setItemSpacingDp(2f).setItemsPerRow(7).build()
+
+    fun rowStyle(profile: Monitor.DisplayProfile, index: Int): Monitor.Row =
+        profile.rowsList.getOrNull(index) ?: defaultRow
+
+    fun rowLimit(profile: Monitor.DisplayProfile, index: Int): Int =
+        rowStyle(profile, index).itemsPerRow
+
+    fun displayRows(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<List<Monitor.ItemLayout>> {
         val items = renderableItems(config, profile)
         return buildList {
             var start = 0
@@ -41,16 +37,24 @@ object DisplayProfiles {
         }
     }
 
-    private fun renderableItems(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<Monitor.ItemLayout> {
+    internal fun hasVisibleItems(config: Monitor.Configuration, profile: Monitor.DisplayProfile): Boolean {
+        val configured = config.itemsList.associateBy { it.id }
+        return profile.itemsList.any { layout -> isRenderable(configured[layout.id], layout) }
+    }
+
+    internal fun renderableItems(config: Monitor.Configuration, profile: Monitor.DisplayProfile): List<Monitor.ItemLayout> {
         val configured = config.itemsList.associateBy { it.id }
         return profile.itemsList.filter { layout ->
-            val item = configured[layout.id] ?: return@filter false
-            layout.enabled && (item.id != "cpu" && item.id != "gpu" || hasLabel(item) ||
-                layout.showBar || layout.showUsage || layout.showFrequency)
+            isRenderable(configured[layout.id], layout)
         }.sortedBy { it.order }
     }
 
-    @JvmStatic
+    private fun isRenderable(item: Monitor.Item?, layout: Monitor.ItemLayout): Boolean {
+        if (item == null || !layout.enabled) return false
+        if (item.id != "cpu" && item.id != "gpu") return true
+        return item.label.isNotBlank() || layout.showBar || layout.showUsage || layout.showFrequency
+    }
+
     fun resolveCharging(config: Monitor.Configuration, profile: Monitor.DisplayProfile, charging: Boolean): Monitor.DisplayProfile {
         if (profile.itemsList.none { it.enabled && it.chargingOnly }) return profile
         val items = renderableItems(config, profile)
@@ -67,12 +71,8 @@ object DisplayProfiles {
             .build()
     }
 
-    @JvmStatic
-    fun stored(config: Monitor.Configuration, landscape: Boolean): Monitor.DisplayProfile = when {
-        landscape && config.hasLandscapeProfile() -> config.landscapeProfile
-        !landscape && config.hasPortraitProfile() -> config.portraitProfile
-        else -> fromLegacy(config)
-    }
+    fun stored(config: Monitor.Configuration, landscape: Boolean): Monitor.DisplayProfile =
+        if (landscape) config.landscapeProfile else config.portraitProfile
 
     fun copyFromOther(config: Monitor.Configuration.Builder, landscape: Boolean) {
         val source = stored(config.build(), !landscape)
@@ -81,7 +81,7 @@ object DisplayProfiles {
 
     fun editRow(profile: Monitor.DisplayProfile.Builder, index: Int, transform: Monitor.Row.Builder.() -> Unit) {
         if (index !in 0..12) return
-        while (profile.rowsCount <= index) profile.addRows(defaultRow(profile.rowsCount, profile.legacySpacing))
+        while (profile.rowsCount <= index) profile.addRows(defaultRow)
         profile.setRows(index, profile.getRows(index).toBuilder().apply(transform))
     }
 
@@ -99,48 +99,6 @@ object DisplayProfiles {
         }
     }
 
-    @JvmStatic fun offsetX(layout: Monitor.ItemLayout): Int =
-        layout.offsetXDp + layout.offsetRightDp - layout.offsetLeftDp
-
-    @JvmStatic fun offsetY(layout: Monitor.ItemLayout): Int =
-        layout.offsetYDp + layout.offsetDownDp - layout.offsetUpDp
-
-    /** Store the new signed axis value and consume any offsets from older backups. */
-    @JvmStatic fun setOffsetX(builder: Monitor.ItemLayout.Builder, value: Int) {
-        builder.setOffsetXDp(value).setOffsetLeftDp(0).setOffsetRightDp(0)
-    }
-
-    @JvmStatic fun setOffsetY(builder: Monitor.ItemLayout.Builder, value: Int) {
-        builder.setOffsetYDp(value).setOffsetUpDp(0).setOffsetDownDp(0)
-    }
-
-    fun fromLegacy(config: Monitor.Configuration): Monitor.DisplayProfile =
-        Monitor.DisplayProfile.newBuilder()
-            .setItemsPerRow(config.itemsPerRow)
-            .setOffsetXDp(config.offsetXDp)
-            .setOffsetYDp(config.offsetYDp)
-            .setRowSpacingDp(config.rowSpacingDp)
-            .addAllRows(config.rowsList)
-            .addAllItems(config.itemsList.map { item ->
-                Monitor.ItemLayout.newBuilder()
-                    .setId(item.id)
-                    .setEnabled(item.enabled)
-                    .setOrder(item.order)
-                    .setShowBar(item.showBar)
-                    .setShowUsage(item.showUsage)
-                    .setShowFrequency(item.showFrequency)
-                    .setShowFrequencyUnit(true)
-                    .setBarUsageGapDp(2f)
-                    .setUsageFrequencyGapDp(0f)
-                    .setOffsetLeftDp(0)
-                    .setOffsetRightDp(0)
-                    .setOffsetUpDp(0)
-                    .setOffsetDownDp(0)
-                    .build()
-            })
-            .build()
-
-    @JvmStatic
     fun resetItem(profile: Monitor.DisplayProfile, defaults: Monitor.DisplayProfile, id: String): Monitor.DisplayProfile {
         val defaultItem = defaults.itemsList.firstOrNull { it.id == id } ?: return profile
         val ordered = profile.itemsList.sortedBy { it.order }.toMutableList()

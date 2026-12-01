@@ -7,11 +7,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 internal class MetricReorder(private val list: LazyListState, private val edge: Float) {
     private class Drag(val id: String, val origin: List<String>, val firstIndex: Int, top: Float, val gripY: Float) {
@@ -50,16 +54,16 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
     }
 
     fun Modifier.dragHandle(
-        id: String, ids: () -> List<String>, gripTop: Float, haptic: HapticFeedback,
+        id: String, ids: () -> List<String>, gripTop: () -> Float, haptic: HapticFeedback,
         onStart: () -> Unit, save: (List<String>, () -> Unit) -> Unit
-    ) = pointerInput(this@MetricReorder, id, gripTop) {
+    ) = pointerInput(this@MetricReorder, id) {
         detectDragGesturesAfterLongPress(
             onDragStart = { position ->
                 val sequence = ids()
                 val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
                 val index = sequence.indexOf(id)
                 if (order == null && row != null && index >= 0) {
-                    drag = Drag(id, sequence, row.index - index, row.offset.toFloat(), gripTop + position.y)
+                    drag = Drag(id, sequence, row.index - index, row.offset.toFloat(), gripTop() + position.y)
                     order = sequence
                     onStart()
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -87,28 +91,41 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
         )
     }
 
-    suspend fun scrollWhileDragging() {
-        val active = drag ?: return
-        var last = withFrameNanos { it }
-        while (drag === active) {
-            val now = withFrameNanos { it }
-            val elapsed = ((now - last) / 1_000_000_000f).coerceAtMost(.05f)
-            last = now
-            updateOrder(active)
-            val sequence = order ?: break
-            val pointer = active.top + active.gripY
-            val layout = list.layoutInfo
-            val zone = edge.coerceAtMost((layout.viewportEndOffset - layout.viewportStartOffset) / 2f)
-            if (zone <= 0f) continue
-            val upper = layout.viewportStartOffset + zone
-            val lower = layout.viewportEndOffset - zone
-            val speed = when {
-                pointer < upper && sequence.first() != active.id -> (pointer - upper) / zone
-                pointer > lower && sequence.last() != active.id -> (pointer - lower) / zone
-                else -> 0f
-            }.coerceIn(-1f, 1f)
-            if (speed != 0f) list.scrollBy(speed * edge * 9 * elapsed)
+    suspend fun trackDrag() = coroutineScope {
+        val active = drag ?: return@coroutineScope
+        launch {
+            // A move changes the visible row offsets on the next layout pass.
+            snapshotFlow { list.layoutInfo }.collect {
+                if (drag === active) updateOrder(active)
+            }
         }
+        snapshotFlow { scrollSpeed(active) != 0f }.collectLatest { scrolling ->
+            if (!scrolling) return@collectLatest
+            var last = withFrameNanos { it }
+            while (true) {
+                val now = withFrameNanos { it }
+                val speed = scrollSpeed(active)
+                val elapsed = ((now - last) / 1_000_000_000f).coerceAtMost(.05f)
+                last = now
+                if (speed != 0f) list.scrollBy(speed * edge * 9 * elapsed)
+            }
+        }
+    }
+
+    private fun scrollSpeed(active: Drag): Float {
+        if (drag !== active) return 0f
+        val sequence = order ?: return 0f
+        val layout = list.layoutInfo
+        val zone = edge.coerceAtMost((layout.viewportEndOffset - layout.viewportStartOffset) / 2f)
+        if (zone <= 0f) return 0f
+        val pointer = active.top + active.gripY
+        val upper = layout.viewportStartOffset + zone
+        val lower = layout.viewportEndOffset - zone
+        return when {
+            pointer < upper && sequence.first() != active.id && list.canScrollBackward -> (pointer - upper) / zone
+            pointer > lower && sequence.last() != active.id && list.canScrollForward -> (pointer - lower) / zone
+            else -> 0f
+        }.coerceIn(-1f, 1f)
     }
 
     private fun itemOffset(id: String) = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }?.offset

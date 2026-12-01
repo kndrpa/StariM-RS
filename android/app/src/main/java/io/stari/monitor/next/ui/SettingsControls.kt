@@ -1,19 +1,42 @@
 package io.stari.monitor.next.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider as MaterialSlider
+import androidx.compose.material3.SliderState
+import androidx.compose.material3.TextButton as MaterialTextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -28,34 +51,116 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Alignment
 import kotlin.math.roundToInt
-import top.yukonga.miuix.kmp.basic.Slider
+import io.stari.monitor.next.ui.kit.material.ExpressiveSwitch
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.Button as MiuixButton
+import top.yukonga.miuix.kmp.basic.ButtonDefaults as MiuixButtonDefaults
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator as MiuixCircularProgressIndicator
+import top.yukonga.miuix.kmp.basic.Icon as MiuixIcon
+import top.yukonga.miuix.kmp.basic.Slider as MiuixSlider
+import top.yukonga.miuix.kmp.basic.Switch as MiuixSwitch
 import top.yukonga.miuix.kmp.basic.TextButton as MiuixTextButton
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference as MiuixSwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 internal val LocalClickSound = staticCompositionLocalOf<() -> Unit> { {} }
 
 @Composable
 internal fun TextButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val playClick = LocalClickSound.current
-    MiuixTextButton(text = text, onClick = { playClick(); onClick() }, modifier = modifier, enabled = enabled)
+    val action = { playClick(); onClick() }
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        MaterialTextButton(onClick = action, modifier = modifier, enabled = enabled) { Text(text) }
+    } else {
+        MiuixTextButton(text = text, onClick = action, modifier = modifier, enabled = enabled)
+    }
+}
+
+@Composable
+internal fun ConnectionActionButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    connecting: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val playClick = LocalClickSound.current
+    val action = { playClick(); onClick() }
+    val available = enabled && !connecting
+    val label = if (connecting) "连接中…" else text
+    val iconModifier = Modifier.size(18.dp)
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        FilledTonalButton(
+            onClick = action,
+            modifier = modifier,
+            enabled = available,
+            contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+        ) {
+            if (connecting) CircularProgressIndicator(iconModifier, strokeWidth = 2.dp)
+            else Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = iconModifier)
+            Spacer(Modifier.size(ButtonDefaults.IconSpacing))
+            Text(label)
+        }
+    } else {
+        MiuixButton(
+            onClick = action,
+            modifier = modifier,
+            enabled = available,
+            minHeight = 48.dp,
+            colors = MiuixButtonDefaults.buttonColorsPrimary(),
+            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            if (connecting) MiuixCircularProgressIndicator(strokeWidth = 2.dp, size = 18.dp)
+            else MiuixIcon(Icons.Rounded.Refresh, contentDescription = null, modifier = iconModifier)
+            Spacer(Modifier.size(8.dp))
+            Text(label)
+        }
+    }
 }
 
 @Composable
 internal fun SwitchPreference(title: String, checked: Boolean, summary: String? = null, enabled: Boolean = true,
-    onCheckedChange: (Boolean) -> Unit) {
+    toggleOnRow: Boolean = true, onCheckedChange: (Boolean) -> Unit) {
     val playClick = LocalClickSound.current
-    MiuixSwitchPreference(title = title, summary = summary, checked = checked, enabled = enabled,
-        onCheckedChange = { playClick(); onCheckedChange(it) })
+    val change: (Boolean) -> Unit = { playClick(); onCheckedChange(it) }
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        ListItem(
+            modifier = if (toggleOnRow) {
+                Modifier.toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = change)
+            } else Modifier,
+            content = { Text(title, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else .38f)) },
+            supportingContent = summary?.let { { Hint(it) } },
+            trailingContent = {
+                if (toggleOnRow) ExpressiveSwitch(checked, onCheckedChange = null, enabled = enabled)
+                else Switch(checked, change, enabled, title)
+            },
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        )
+    } else if (toggleOnRow) {
+        MiuixSwitchPreference(title = title, summary = summary, checked = checked, enabled = enabled, onCheckedChange = change)
+    } else {
+        BasicComponent(title = title, summary = summary, enabled = enabled,
+            endActions = { Switch(checked, change, enabled, title) })
+    }
+}
+
+@Composable
+internal fun Switch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boolean, label: String) {
+    val modifier = Modifier.semantics { contentDescription = label }
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        ExpressiveSwitch(checked, onCheckedChange, modifier, enabled = enabled)
+    } else {
+        MiuixSwitch(checked, onCheckedChange = onCheckedChange, modifier = modifier, enabled = enabled)
+    }
 }
 
 /** Drafts remain local until the user applies them; only server echoes mark a value as saved. */
@@ -91,6 +196,28 @@ internal fun FloatField(title: String, value: Float, enabled: Boolean, minimum: 
         valid = { it.toFloatOrNull()?.let { n -> n.isFinite() && n in minimum..maximum } == true },
         invalidMessage = "范围 $minimum～$maximum") { onApply(it.toFloat()) }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MaterialSettingsSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    enabled: Boolean = true,
+    onValueChangeFinished: () -> Unit,
+) {
+    val state = remember(valueRange, steps) { SliderState(value, steps, valueRange) }
+    state.value = value
+    MaterialSlider(
+        state = state,
+        modifier = modifier,
+        enabled = enabled,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+    )
+}
+
 /** The value opens a dialog for precise edits. */
 @Composable
 internal fun SliderField(title: String, value: Float, enabled: Boolean, minimum: Float, maximum: Float,
@@ -115,29 +242,39 @@ internal fun SliderField(title: String, value: Float, enabled: Boolean, minimum:
         TextButton(text = "$shown $suffix", enabled = enabled, onClick = { draft = shown; editing = true })
     }
     Spacer(Modifier.height(18.dp))
-    Slider(value = sliderValue.coerceIn(minimum, maximum), onValueChange = {
+    val slide: (Float) -> Unit = {
         sliderValue = it
         dragging = true
         onPreview(it)
-    }, onValueChangeFinished = {
+    }
+    val finish: () -> Unit = {
         if (dragging) { dragging = false; onChange(sliderValue) }
-    }, valueRange = minimum..maximum,
-        steps = steps, enabled = enabled, modifier = Modifier.fillMaxWidth())
+    }
+    val sliderModifier = Modifier.fillMaxWidth().lockPageSwipe(LocalPageSwipeLock.current)
+    val current = sliderValue.coerceIn(minimum, maximum)
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        MaterialSettingsSlider(current, slide, sliderModifier, minimum..maximum, steps, enabled, finish)
+    } else {
+        MiuixSlider(current, slide, sliderModifier, enabled, onValueChangeFinished = finish,
+            valueRange = minimum..maximum, steps = steps)
+    }
     Spacer(Modifier.height(14.dp))
-    WindowDialog(show = editing, title = title, summary = "范围 ${formatLimit(minimum, decimals)}～${formatLimit(maximum, decimals)} $suffix",
-        onDismissRequest = { editing = false }) {
-        Column {
-            TextField(value = draft, onValueChange = { draft = it }, label = "数值（$suffix）", enabled = true,
-                singleLine = true, modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(text = "取消", onClick = { editing = false }, modifier = Modifier.weight(1f))
-                TextButton(text = "应用", enabled = draft.toFloatOrNull()?.let { it.isFinite() && it in minimum..maximum } == true,
-                    onClick = { draft.toFloatOrNull()?.let { next -> sliderValue = next; onChange(next) }; editing = false },
-                    modifier = Modifier.weight(1f))
+    val enteredValue = draft.toFloatOrNull()?.takeIf { it.isFinite() && it in minimum..maximum }
+    WindowDialog(
+        show = editing, title = title, summary = "范围 ${formatLimit(minimum, decimals)}～${formatLimit(maximum, decimals)} $suffix",
+        onDismissRequest = { editing = false },
+        confirmText = "应用",
+        confirmEnabled = enteredValue != null,
+        onConfirm = {
+            if (enteredValue != null) {
+                sliderValue = enteredValue
+                onChange(enteredValue)
             }
-        }
+            editing = false
+        },
+    ) {
+        TextField(value = draft, onValueChange = { draft = it }, label = "数值（$suffix）",
+            modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
     }
 }
 
@@ -147,14 +284,62 @@ private fun formatLimit(value: Float, decimals: Int): String =
 @Composable
 internal fun Choice(title: String, values: List<String>, selected: Int, enabled: Boolean, summary: String? = null, choose: (Int) -> Unit) {
     val playClick = LocalClickSound.current
-    OverlayDropdownPreference(title = title, summary = summary, items = values, selectedIndex = selected.coerceIn(values.indices),
-        enabled = enabled, onSelectedIndexChange = { playClick(); choose(it) })
+    val current = selected.coerceIn(values.indices)
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        var expanded by remember { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button) { playClick(); expanded = true }
+            .heightIn(min = 54.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                Text(title)
+                if (!summary.isNullOrBlank()) Hint(summary)
+            }
+            Box {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(values[current], color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                    Icon(Icons.Rounded.ArrowDropDown, null, tint = MaterialTheme.colorScheme.primary)
+                }
+                DropdownMenu(expanded && enabled, onDismissRequest = { expanded = false }) {
+                    values.forEachIndexed { index, value ->
+                        DropdownMenuItem(text = { Text(value) }, onClick = {
+                            expanded = false
+                            if (index != current) { playClick(); choose(index) }
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        OverlayDropdownPreference(title = title, summary = summary, items = values, selectedIndex = current,
+            enabled = enabled, onSelectedIndexChange = { playClick(); choose(it) })
+    }
 }
 
 @Composable
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal fun ModeSelector(values: List<String>, selected: Int, modifier: Modifier = Modifier, choose: (Int) -> Unit) {
-    val colors = MiuixTheme.colorScheme
     val playClick = LocalClickSound.current
+    if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
+        Row(modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+            values.forEachIndexed { index, title ->
+                FilledTonalToggleButton(
+                    checked = selected == index,
+                    onCheckedChange = { if (selected != index) { playClick(); choose(index) } },
+                    modifier = Modifier.weight(1f).semantics { role = Role.RadioButton },
+                    shapes = when (index) {
+                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        values.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(title, maxLines = 1)
+                }
+            }
+        }
+        return
+    }
+    val colors = MiuixTheme.colorScheme
     Row(modifier.selectableGroup().clip(RoundedCornerShape(12.dp))
         .background(colors.onSurfaceContainerVariant.copy(alpha = .10f)).padding(3.dp)) {
         values.forEachIndexed { index, title ->

@@ -1,30 +1,38 @@
 # 发行文件
 
-本地构建按 `releases/<版本>/` 保存。安装包通过 GitHub Releases 分发，Git 只收录源码和发行说明。
+本地构建按 `releases/<版本>/` 保存。GitHub 仓库保存源码、构建配置、必要文档和许可证，GitHub Releases 提供以下三个附件。
 
 | 文件 | 用途 |
 | --- | --- |
 | `StariM-RS-<版本>.apk` | arm64 安装包 |
 | `StariM-RS-<版本>-source.zip` | 对应源码和构建脚本 |
-| `StariM-RS-icon.png` | 应用图标，512 × 512 PNG |
-| `SHA256SUMS.txt`、`manifest.json` | 文件校验值和构建信息 |
+| `SHA256SUMS.txt` | 上述 APK 和源码包的 SHA-256 校验值 |
 
-## 首次推送到 GitHub
+本地生成的 `manifest.json`、图标和模拟器脚本保存在构建目录，供核对构建或本地测试使用。
 
-打开 [GitHub 新建仓库](https://github.com/new)，选择要发布到的个人账号或组织，仓库名可用 `StariM-RS`，可见性选 **Public**。保持 README、`.gitignore` 和许可证的初始化选项关闭，本地仓库已经包含这三个文件。
+当前候选版为 **2.0.0-rc.1（RC1）**，对应标签为 `v2.0.0-rc.1`。实际发布时标记为预发布，欢迎试用和反馈，后续根据反馈推出正式版。
 
-创建后，在项目根目录运行下面的命令。把第一行的地址换成仓库页面提供的 HTTPS 地址。
+## 构建发行文件
+
+在 `release.properties` 更新版本号和 `versionCode`，同步 `Cargo.toml` 的工作区版本与 `Cargo.lock`，更新 [README](../README.md) 和 [更新日志](../docs/CHANGELOG.md)，再提交对应源码。创建与实际版本一致的标签，传给构建脚本。
 
 ```powershell
-git remote add origin https://github.com/你的账号/StariM-RS.git
-git push -u origin main
-git push origin v1.0.0
+$releaseInfo = ConvertFrom-StringData (Get-Content release.properties -Raw)
+$releaseTag = 'v' + $releaseInfo.versionName
+git tag $releaseTag
+./scripts/build.ps1 -Tag $releaseTag
 ```
 
-## 创建 Release
+本地试用可以直接运行 `./scripts/build.ps1`。本地源码包包含当时的工作区内容，`manifest.json` 记录是否含未提交改动。[构建环境](../docs/DEVELOPMENT.md#构建与验证)
 
-1. 首次发布可直接使用准备好的 `releases/1.0.0/`。后续版本按[开发者文档](../docs/DEVELOPMENT.md#构建与验证)构建并校验产物，提交源码并推送对应标签。
-2. 进入仓库的 **Releases**，点击 **Draft a new release**。首次发布选择已推送的 `v1.0.0` 标签，标题可用 `StariM RS v1.0.0 公测`。
-3. 上传表中列出的五个文件。公测时勾选 **Set as a pre-release**，再点击 **Publish release**。
+## 准备附件与发布
 
-已有公测使用本地 debug 签名。后续公测继续用同一证书，已有用户才能覆盖升级。决定更换签名前，请在发行说明里写明先导出备份，再卸载旧包并安装新包。
+从版本目录取出 APK 和对应源码包，按实际上传的两个文件生成 `SHA256SUMS.txt`。发布说明使用 [2.0 RC1 更新日志](../docs/CHANGELOG.md)，并核对正文与安装包版本一致。
+
+发布说明保留醒目的升级提醒：**2.0 相比原版 1.x 改动巨大，与 1.x 不兼容，需要单独安装并重新配置。** 同包名的 2.0 测试版可按覆盖升级流程处理。
+
+1. 推送发行提交和对应 Git 标签。
+2. 进入仓库的 **Releases**，点击 **Draft a new release**，选择该版本的标签。
+3. 上传表中列出的三个附件。RC、预览或公测版本勾选 **Set as a pre-release**，正式版按正式 Release 发布。
+
+现有测试版本使用 debug 签名，RC1 沿用同一证书，支持已有同包名版本覆盖升级。决定更换签名前，请在发行说明里写明先导出备份，再卸载旧包并安装新包。

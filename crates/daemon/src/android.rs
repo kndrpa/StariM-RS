@@ -3,7 +3,8 @@
 //! or SELinux policy injection is needed by the APK clients.
 use crate::{platform, service, storage::Store};
 use std::{
-    ffi::c_void,
+    ffi::{CString, c_char, c_int, c_void},
+    io::{self, Write},
     os::fd::FromRawFd,
     os::unix::net::UnixStream,
     sync::{Arc, OnceLock, mpsc as blocking},
@@ -17,11 +18,39 @@ struct Session {
 }
 static BACKEND: OnceLock<Result<mpsc::Sender<Session>, i32>> = OnceLock::new();
 
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+}
+
+struct AndroidLog;
+
+impl Write for AndroidLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Ok(text) = CString::new(bytes) {
+            const ANDROID_LOG_WARN: c_int = 5;
+            // SAFETY: Both strings are NUL-terminated and valid for the duration of the call.
+            unsafe { __android_log_write(ANDROID_LOG_WARN, c"StariNext".as_ptr(), text.as_ptr()) };
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn initialize() -> Result<mpsc::Sender<Session>, i32> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Err(1);
     }
+    let _ = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(|| AndroidLog)
+        .try_init();
     let (ready, result) = blocking::sync_channel(1);
     std::thread::Builder::new()
         .name("Stari-Rust".into())
@@ -37,7 +66,7 @@ fn initialize() -> Result<mpsc::Sender<Session>, i32> {
                 }
             };
             runtime.block_on(async move {
-                let store = match Store::initialize("/data/adb/starim-rs".into()) {
+                let store = match Store::initialize("/data/adb/com.stari.monitor.rs".into()) {
                     Ok(store) => store,
                     Err(_) => {
                         let _ = ready.send(Err(3));
@@ -51,13 +80,8 @@ fn initialize() -> Result<mpsc::Sender<Session>, i32> {
                         return;
                     }
                 };
-                let (worker, results, capabilities) = service::worker();
-                let Ok(capabilities) = capabilities.await else {
-                    let _ = ready.send(Err(5));
-                    return;
-                };
-                let shared = Arc::new(Mutex::new(service::Service::new(store, capabilities)));
-                tokio::spawn(service::schedule(shared.clone(), worker, results));
+                let shared = Arc::new(Mutex::new(service::Service::new(store, vec![])));
+                tokio::spawn(service::start_sampler(shared.clone()));
                 let (sender, mut incoming) = mpsc::channel::<Session>(16);
                 if ready.send(Ok(sender)).is_err() {
                     return;

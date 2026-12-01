@@ -6,6 +6,7 @@ import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import io.stari.monitor.next.BuildConfig;
 import io.stari.monitor.next.root.IRootBackend;
+import io.stari.monitor.next.root.ITaskFpsListener;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -16,6 +17,9 @@ public final class IpcSmokeService extends Service {
         @Override public int rootUid() { return android.os.Process.myUid(); }
         @Override public int buildNumber() { return BuildConfig.VERSION_CODE; }
         @Override public boolean restartSystemUi() { return false; }
+        @Override public void startTaskFps(int taskId, ITaskFpsListener listener) { throw new UnsupportedOperationException(); }
+        @Override public void stopTaskFps(ITaskFpsListener listener) { throw new UnsupportedOperationException(); }
+        @Override public void diagnosticTimeline(ParcelFileDescriptor output, boolean detailed) { diagnostics(output); }
         @Override public void diagnostics(ParcelFileDescriptor output) {
             try (var stream = new ParcelFileDescriptor.AutoCloseOutputStream(output)) {
                 stream.write("binder-pipe-evidence".getBytes(java.nio.charset.StandardCharsets.UTF_8));

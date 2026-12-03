@@ -31,7 +31,6 @@ class MonitorRepository(private val scope: CoroutineScope, context: Context) {
     private var subscriptionJob: Job? = null
     private var foreground = false
     private var dashboardMetrics = emptySet<String>()
-    private var diagnosticsVisible = false
     private var diagnosticMetrics = emptySet<String>()
 
     init {
@@ -45,12 +44,10 @@ class MonitorRepository(private val scope: CoroutineScope, context: Context) {
     fun start() { foreground = true; client.start() }
     fun retry() { if (foreground) client.retry() }
     fun stop() { foreground = false; subscriptionJob?.cancel(); client.stop() }
-    fun setVisibleReadings(home: Set<String>, diagnostics: Boolean, selected: Set<String>) {
-        val wanted = if (diagnostics) selected else emptySet()
-        if (dashboardMetrics == home && diagnosticsVisible == diagnostics && diagnosticMetrics == wanted) return
+    fun setVisibleReadings(home: Set<String>, diagnostics: Set<String>) {
+        if (dashboardMetrics == home && diagnosticMetrics == diagnostics) return
         dashboardMetrics = home
-        diagnosticsVisible = diagnostics
-        diagnosticMetrics = wanted
+        diagnosticMetrics = diagnostics
         if (connection.value.connected && foreground) renewSubscription()
     }
 
@@ -65,9 +62,9 @@ class MonitorRepository(private val scope: CoroutineScope, context: Context) {
     private fun renewSubscription() {
         subscriptionJob?.cancel()
         val demands = visibleDemand(_state.value.snapshot?.config)
-        val active = diagnosticsVisible || demands.isNotEmpty()
+        val active = demands.isNotEmpty()
         val subscription = Monitor.Subscription.newBuilder().setActive(active)
-            .setObserveSamples(diagnosticsVisible).setLeaseMs(30_000).apply {
+            .setObserveSamples(diagnosticMetrics.isNotEmpty()).setLeaseMs(30_000).apply {
             for ((id, interval) in demands) {
                 addDemands(Monitor.Demand.newBuilder().setMetricId(id).setIntervalMs(interval))
             }

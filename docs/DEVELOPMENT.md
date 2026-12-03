@@ -7,7 +7,7 @@
 | 路径 | 用途 |
 | --- | --- |
 | `android/` | 独立 Android Gradle 工程，含 Wrapper、构建配置、App 和 framework stubs |
-| `android/app/` | Android App、Root Binder/RootService、SystemUI 适配、诊断、测试和 debug-only 预览入口 |
+| `android/app/` | Android App、Root Binder/RootService、SystemUI 适配、诊断、应用内预览和单元测试 |
 | `android/app/src/main/.../ui/` | Compose/Miuix 页面、交互和指标格式化 |
 | `android/app/src/main/.../data/` | App 到后端的连接、订阅和状态归并 |
 | `android/app/src/main/.../root/` | libsu、Binder 身份检查、匿名 FD 和 JNI 封装 |
@@ -47,7 +47,7 @@ App 通过 libsu 启动 UID 0 的 daemon `RootService`，Rust 动态库在该服
 
 ## 采样与指标
 
-App 在 Activity 可见时运行连接。首页按可见指标订阅采样，诊断页接收后端已经采到的实时读数，并按需订阅用户在该页选中的指标。离开对应页面或进入后台时释放订阅。SystemUI 生命周期独立，只在显示表面挂载且存在当前方向可见项目时订阅。订阅整体替换，客户端每 10 秒续租 30 秒；断开或租约到期后需求释放。后端对每个指标聚合最短周期，按实际到期时间调度，空闲时等待订阅或配置变化。
+App 在 Activity 可见时运行连接。首页按可见指标订阅采样，诊断页的「实时读数」默认折叠，展开时订阅所有硬件指标并复用已有采样。离开对应页面或进入后台时释放订阅。SystemUI 生命周期独立，只在显示表面挂载且存在当前方向可见项目时订阅。订阅整体替换，客户端每 10 秒续租 30 秒；断开或租约到期后需求释放。后端对每个指标聚合最短周期，按实际到期时间调度，空闲时等待订阅或配置变化。
 
 CPU、GPU、电池与温度共享一个工作线程，内存与网络共享另一个，帧率内核节点单独读取。图层命令独立执行，解析完成后再短暂持有会话锁发布结果。CPU 和网络以两次计数器快照的差值计算，首轮标记预热。常规采样按有效订阅运行，短时帧率诊断有独立时限，遥测保留在内存。固定节点适配器和 GPU 路径缓存见 [GPU 读取说明](GPU.md)。
 
@@ -56,7 +56,7 @@ CPU、GPU、电池与温度共享一个工作线程，内存与网络共享另�
 | CPU | `/proc/stat` 差分；每核使用率放入 `values`，频率单位按来源换算为 MHz |
 | GPU | MTK GED / 已识别 devfreq / Qualcomm KGSL；频率与占用分别检测，合法 0 与缺失分开 |
 | RAM / swap | `MemAvailable`、`SwapFree`；关闭的 swap 是有效 0 |
-| 电池 | `power_supply` 的主电池、BMS 和标为 `Battery` 的内置电池节点。统一转换为 °C、V、A、W，电流方向按对应电池状态确定，功率按同一电池的电压、电流和用户倍率计算 |
+| 电池 | `power_supply` 的主电池、BMS 和标为 `Battery` 的内置电池节点。统一转换为 %、°C、V、A、W。电流按配置的原始单位（微安或毫安）换算，再按对应电池状态确定方向。功率按同一电池的电压、电流和用户倍率计算 |
 | CPU 温度 | 优先取已识别的 CPU 热区最高温度，其次使用明确标注的 SoC 热区。样本记录所选节点和热区类型 |
 | 网络 | 物理接口 RX/TX 差分，排除 loopback、VPN 和已知汇总接口。接口重建或计数归零后重新建立基线，缺少可识别的接口时显示暂不可用。单位 B/s |
 | FPS | 自动模式使用前台应用的 FPSGO、SurfaceFlinger 应用图层或系统任务回调。屏幕节奏通过独立模式选择 |
@@ -70,15 +70,15 @@ Rust core 创建和验证完整配置。Android 提交配置时带上 `expected_
 
 设置页的监视器总开关 `enabled` 控制 SystemUI 表面与采样订阅。 `home_enabled` 单独控制 App 首页监测。SystemUI 重启按钮始终独立显示。显示模式、屏幕方向、息屏显示、粗体、采样周期和数值格式分别由配置字段控制。文字颜色按深浅场景分别保存，留空时跟随 SystemUI。
 
-竖屏和横屏分别存于 `Configuration.portrait_profile` / `landscape_profile`。布局包括每行项目数、整体位置、分行偏移与间距、项目开关与顺序、单项水平和垂直偏移，以及 CPU/GPU 子项显示、间距和 MHz 开关。复制只替换当前方向的布局。SystemUI 只订阅当前方向需要的指标，首页只订阅页面用到的指标。
+竖屏和横屏分别存于 `Configuration.portrait_profile` / `landscape_profile`。布局包括整体及分项缩放、每行项目数、整体位置、分行偏移与间距、项目开关与顺序、单项水平和垂直偏移，以及 CPU/GPU 子项显示、间距和 MHz 开关。复制只替换当前方向的布局。SystemUI 只订阅当前方向需要的指标，首页只订阅页面用到的指标。
 
 默认布局参考原版配置。竖屏默认 6 项，横屏多显示时间和交换空间，电流默认关闭。每行可以单独设置项目上限，首行默认最多 13 项，后续各行默认 7 项。各行使用固定数值列宽，超出可用宽度时按整行收紧。CPU 频率的最小值、最大值各有固定宽度。CPU、GPU 柱状图可分别切换彩色，GPU 0% 仍显示底柱。
 
-拖动间距和偏移滑条时，App 每隔约 24 ms 把最新布局发给后端。后端校验本次布局，再转发给同一用户的 SystemUI，临时数值只留在内存。松手提交一次正式配置，保存或断开连接后清掉临时布局。保存布局会保留有效读数，更换 GPU 来源或电池功耗倍率时重新采集对应指标。应用内预览复用相同渲染，只生成当前可见页面或监视条所需的模拟指标。预览配置留在当前会话，页面右下角标注「模拟数据」。
+拖动间距和偏移滑条时，App 每隔约 24 ms 把最新布局发给后端。后端校验本次布局，再转发给同一用户的 SystemUI，临时数值只留在内存。松手提交一次正式配置，保存或断开连接后清掉临时布局。保存布局会保留有效读数，更换 GPU 来源、电池电流上报单位或功耗倍率时重新采集对应指标。应用内预览复用相同渲染，只生成当前可见页面或监视条所需的模拟指标。预览配置留在当前会话，页面右下角标注「模拟数据」。
 
 横竖屏各自保存左、右安全区。竖屏默认左右各 17 dp，横屏默认均为 0 dp。监视条按扣除安全区后的宽度测量，每行超出可用宽度时收紧。两套方向布局均为必填，共用标签、字号和数值格式。修改 Rust 默认值后，在仓库根目录执行 `cargo run --locked -q -p stari-daemon -- --write-preview-state android/app/src/main/assets/preview-state.pb`，由 Rust 生成应用内默认配置。桌面测试校验两端一致。备份 JSON 上限为 128 KiB。
 
-首页根据当前构建的宿主报告显示工作状态，等待连接、工作中和已关闭时均可点击状态卡确认重启 SystemUI。设置页也有独立的重启按钮。Root Binder 校验 App 身份后请求重启，由 Android 重新拉起 SystemUI。
+首页根据宿主报告显示监视条状态。框架报告模块待更新时，首页状态卡显示独立的「重新加载」按钮，Root 连上且当前版本的后端就绪后才可点击。需要重启时，独立的「重启 SystemUI」按钮会打开确认框。Root Binder 校验 App 身份后请求重启，由 Android 重新拉起 SystemUI。
 
 `HostController` 管理唯一 SystemUI 表面，切换 overlay/status bar 前先移除旧表面。`MonitorStrip` 只渲染配置和样本，不做 I/O。颜色桥接、窗口 API 和 FPS 回调都可能受 ROM 限制；失败应报告不可用或未挂载，不应影响其他指标。
 
@@ -126,7 +126,7 @@ SystemUI 分别上报前台任务的确认时间和帧率采样时间。静止�
 Gradle 走项目的 Wrapper，Rust 依赖使用 `Cargo.lock`。构建脚本通过 SHA-256 校验 `.tools/` 中的 Protoc，缺失或校验失败时重新下载。Gradle、AGP 和 Kotlin 版本由 [Wrapper 配置](../android/gradle/wrapper/gradle-wrapper.properties)和 [Android 构建文件](../android/build.gradle.kts)指定。
 
 ```powershell
-./scripts/build.ps1
+./scripts/build.ps1 -VerifyOnly
 ```
 
 脚本默认从 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 查找 SDK，也可以传 `-AndroidSdk '<SDK 路径>'`。使用独立安装的 NDK 时传 `-AndroidNdk '<NDK 路径>'` 或设置 `ANDROID_NDK_HOME`。脚本检查 Rust 格式、测试和 Clippy，构建 arm64 Rust 库，再运行 Android Release 构建、Lint、单测和打包校验。
@@ -155,8 +155,6 @@ cargo clean
 
 这些命令清理 `android/app/build/` 与 Rust `target/`；下次构建会重新生成，首次构建时间会变长。项目级 `.gradle/`、`.kotlin/` 和 `android/build/` 也存放缓存或临时检查文件。保留 `.tools/protoc.exe` 以便生成协议代码，发行文件位于 `releases/<版本>/`。
 
-真机核验覆盖 Root 授权与开机恢复、SystemUI 注入、GPU 节点、两种显示模式、帧率、旋转和运行开销。设备、ROM 和框架信息保存在本地测试记录，公开文档只保留匿名结果。[验证记录与复测方法](VALIDATION.md)
-
 ## 代码变更入口
 
 提交改动时，请说明设备影响和完成的测试。采样、布局或协议有变化时，同步更新相应文档和受影响的测试。
@@ -164,5 +162,5 @@ cargo clean
 - 新增/修改传输字段：编辑 `protocol/monitor.proto`，同时检查 Rust `stari-protocol` 与 Java/Kotlin 生成代码消费者。
 - 新增/修改指标：先实现 `crates/core/src/readers.rs` 并补解析/无效/有效零测试，再更新配置默认值、订阅需求、UI 格式化、能力诊断和文档。
 - 修改显示设置：检查 `DisplayPage.kt`、`DisplayProfiles.kt`、Rust 布局校验与配置序列化、`HostController` 与 `MonitorStrip`；竖屏和横屏的每行项目数分别保存在各自的 `DisplayProfile` 中。项内偏移使用带符号的水平和垂直 dp 值。新增或缺省的行用 7 项和 2 dp 间距。
-- 修改 Root IPC 或权限：同步 AIDL、Root Binder 与 Provider、`CallerPolicy`、Rust Android FD 入口及 `docs/VALIDATION.md`；拒绝路径也需测试。
+- 修改 Root IPC 或权限时，同步 AIDL、Root Binder 与 Provider、`CallerPolicy` 和 Rust Android FD 入口，并测试拒绝路径。
 - Release 前运行完整 `scripts/build.ps1` 并检查 manifest。

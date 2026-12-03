@@ -110,6 +110,17 @@ class DisplayProfilesTest {
         assertEquals(2, DisplayProfiles.rowLimit(DisplayProfiles.stored(afterLandscape, true), 0))
     }
 
+    @Test fun lastRowCanBeEditedWhenEveryItemHasItsOwnRow() {
+        val profile = Monitor.DisplayProfile.newBuilder().addAllItems(
+            List(14) { index -> Monitor.ItemLayout.newBuilder().setId("item_$index").build() },
+        )
+        DisplayProfiles.editRow(profile, 13) { setOffsetXDp(5) }
+        DisplayProfiles.editRow(profile, 14) { setOffsetXDp(9) }
+
+        assertEquals(14, profile.rowsCount)
+        assertEquals(5, profile.getRows(13).offsetXDp)
+    }
+
     @Test fun copyingEitherOrientationReplacesOnlyTheDestinationProfile() {
         val portrait = Monitor.DisplayProfile.newBuilder().addRows(Monitor.Row.newBuilder().setItemsPerRow(2))
             .addRows(Monitor.Row.newBuilder().setItemSpacingDp(-3f))

@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
+import io.stari.monitor.next.layout.ClockPatterns
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -121,8 +122,37 @@ internal fun DisplayPage(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = LocalAppBottomPadding.current + 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = appOverscrollEffect()) {
             if (section == "layout") item("layout-settings") { Panel() {
+                var fineScale by rememberSaveable(landscape) { mutableStateOf(false) }
                 Choice("显示位置", listOf("悬浮窗", "状态栏"), if (config.displayMode == "status_bar") 1 else 0, connected) {
                     model.change { setDisplayMode(if (it == 0) "overlay" else "status_bar") }
+                }
+                ProfileSlider(model, landscape, "整体缩放", scalePercent(profile.scalePercent), connected, 50f, 200f, suffix = "%") {
+                    setScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(if (fineScale) "收起细调" else "缩放细调", onClick = { fineScale = !fineScale })
+                    TextButton("恢复整体缩放", enabled = connected && profile.scalePercent != 0, onClick = {
+                        model.finishProfileEdit(landscape) { clearScalePercent() }
+                    })
+                }
+                if (fineScale) {
+                    ProfileSlider(model, landscape, "文字缩放", scalePercent(profile.textScalePercent), connected, 50f, 200f, suffix = "%") {
+                        setTextScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                    }
+                    ProfileSlider(model, landscape, "图形缩放", scalePercent(profile.graphicsScalePercent), connected, 50f, 200f, suffix = "%") {
+                        setGraphicsScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                    }
+                    ProfileSlider(model, landscape, "间距缩放", scalePercent(profile.spacingScalePercent), connected, 50f, 200f, suffix = "%") {
+                        setSpacingScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                    }
+                    val scales = listOf(profile.textScalePercent, profile.graphicsScalePercent, profile.spacingScalePercent)
+                    TextButton("重置细调", enabled = connected && scales.any { it != 0 && it != 100 }, onClick = {
+                        model.finishProfileEdit(landscape) {
+                            clearTextScalePercent()
+                            clearGraphicsScalePercent()
+                            clearSpacingScalePercent()
+                        }
+                    })
                 }
                 ProfileSlider(model, landscape, "左侧安全区", profile.safeLeftDp.toFloat(), connected, 0f, 80f) {
                     setSafeLeftDp(it.roundToInt())
@@ -150,7 +180,7 @@ internal fun DisplayPage(
                     Panel("第 ${index + 1} 行") {
                         val row = DisplayProfiles.rowStyle(profile, index)
                         val limit = DisplayProfiles.rowLimit(profile, index)
-                        ProfileSlider(model, landscape, "最多显示项目数", limit.toFloat(), connected, 1f, 13f, suffix = "项") {
+                        ProfileSlider(model, landscape, "最多显示项目数", limit.toFloat(), connected, 1f, profile.itemsCount.toFloat(), suffix = "项") {
                             DisplayProfiles.editRow(this, index) { setItemsPerRow(it.roundToInt()) }
                         }
                         ProfileSlider(model, landscape, "水平偏移（dp）", row.offsetXDp.toFloat(), connected, -100f, 100f) {
@@ -212,6 +242,8 @@ internal fun DisplayPage(
         }
     }
 }
+
+private fun scalePercent(percent: Int) = if (percent == 0) 100f else percent.toFloat()
 
 @Composable
 private fun ProfileSlider(model: MonitorViewModel, landscape: Boolean, title: String, value: Float, enabled: Boolean,
@@ -367,10 +399,13 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
         FloatField(valueSizeTitle, item.valueSp, connected, 5f, 32f) { model.changeItem(item.id) { setValueSp(it) } }
         if (item.id == "time") {
             EditorGroup("时间格式")
-            DisplaySwitch(title = "24 小时制", checked = config.clock24H,
-                enabled = connected, onCheckedChange = { model.change { setClock24H(it) } })
-            DisplaySwitch(title = "显示秒", checked = config.clockSeconds,
-                enabled = connected, onCheckedChange = { model.change { setClockSeconds(it) } })
+            ClockPatternPreference(config, connected) { model.change { setClockPattern(it) } }
+            if (config.clockPattern.isEmpty()) {
+                DisplaySwitch(title = "24 小时制", checked = config.clock24H,
+                    enabled = connected, onCheckedChange = { model.change { setClock24H(it) } })
+                DisplaySwitch(title = "显示秒", checked = config.clockSeconds,
+                    enabled = connected, onCheckedChange = { model.change { setClockSeconds(it) } })
+            }
         } else if (item.id == "date") {
             EditorGroup("日期格式")
             DisplaySwitch(title = "显示年份", checked = config.dateYear,
@@ -447,6 +482,11 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
             DisplaySwitch(title = "显示频率", checked = layout.showFrequency, enabled = connected,
                 onCheckedChange = { updateLayout { setShowFrequency(it) } })
             if (layout.showFrequency) {
+                if (cpu) {
+                    Choice("CPU 频率显示", listOf("最低–最高", "仅最高", "仅最低"), layout.cpuFrequencyMode, connected) {
+                        updateLayout { setCpuFrequencyMode(it) }
+                    }
+                }
                 DisplaySwitch(title = "显示频率单位", checked = layout.showFrequencyUnit, enabled = connected,
                     onCheckedChange = { updateLayout { setShowFrequencyUnit(it) } })
                 if (layout.showFrequencyUnit) {
@@ -488,3 +528,25 @@ private fun displayPrimaryColor() =
 @Composable
 private fun displaySecondaryColor() =
     if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.onSurfaceVariant else MiuixTheme.colorScheme.onSurfaceVariantSummary
+
+@Composable
+private fun ClockPatternPreference(config: Monitor.Configuration, enabled: Boolean, onChange: (String) -> Unit) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    var draft by rememberSaveable { mutableStateOf("") }
+    val valid = ClockPatterns.isValid(draft)
+    val time = remember(open) { java.util.Date() }
+    TextButton("时间显示格式 · " + config.clockPattern.ifEmpty { "跟随开关" }, enabled = enabled, onClick = {
+        draft = config.clockPattern
+        open = true
+    })
+    if (open) WindowDialog(
+        show = true, title = "时间显示格式", summary = "例如 H:mm:ss 或 HH:mm，留空使用原有开关。",
+        onDismissRequest = { open = false },
+        confirmText = "应用", confirmEnabled = enabled && valid,
+        onConfirm = { onChange(draft); open = false },
+    ) {
+        TextField(draft, { draft = it.take(32) }, "自定义格式", singleLine = true, modifier = Modifier.fillMaxWidth())
+        Hint(if (valid) "预览  " + ClockPatterns.preview(draft.ifEmpty { ClockPatterns.builtIn(config) }, time)
+            else "请检查格式，可用 H、h、K、k、m、s 和 a。")
+    }
+}

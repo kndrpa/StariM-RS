@@ -1,6 +1,6 @@
 """Package verified local builds; never installs or publishes anything."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, shutil, struct, subprocess, tomllib, zipfile
+import argparse, hashlib, json, os, re, shutil, struct, subprocess, tempfile, tomllib, zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT / 'android'
@@ -130,23 +130,58 @@ def package_source(archive_path, release_tag):
             entry.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(entry, path.read_bytes())
 
-def verify_android_package(apk):
+def android_build_tools():
     sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
     if not sdk:
-        raise ValueError('Set ANDROID_HOME or ANDROID_SDK_ROOT for APK signature verification')
-    build_tools = Path(sdk) / 'build-tools' / '37.0.0'
-    apksigner = build_tools / 'apksigner.bat'
-    output = subprocess.check_output([str(apksigner), 'verify', '--print-certs', str(apk)], text=True)
-    digests = set(re.findall(r'^(?:Signer #\d+ certificate|V[1-4] Signer: certificate) SHA-256 digest: ([0-9a-f]{64})$',
-                             output, re.MULTILINE | re.IGNORECASE))
-    if len(digests) != 1:
-        raise ValueError('Expected one APK signing certificate in apksigner output')
+        raise ValueError('Set ANDROID_HOME or ANDROID_SDK_ROOT for APK verification')
+    return Path(sdk) / 'build-tools' / '37.0.0'
+
+
+def verify_alignment(apk, build_tools):
     subprocess.run([str(build_tools / 'zipalign.exe'), '-c', '-P', '16', '4', str(apk)], check=True)
-    return digests.pop().lower()
+
+
+def sign_android_package(unsigned_apk, signed_apk, build_tools):
+    default_signing = ROOT / '.local/signing'
+    keystore = Path(os.environ.get('STARI_SIGNING_KEYSTORE', default_signing / 'starim-rs.p12'))
+    lineage = Path(os.environ.get('STARI_SIGNING_LINEAGE', default_signing / 'signing-lineage.bin'))
+    if not keystore.is_file() or not lineage.is_file() or not os.environ.get('STARI_SIGNING_PASSWORD'):
+        raise ValueError('Release signing requires the official key, password and signing lineage. Use --verify-only for an unsigned build.')
+    apksigner = str(build_tools / 'apksigner.bat')
+    subprocess.run([apksigner, 'sign', '--ks', str(keystore), '--ks-key-alias', 'starim-rs',
+                    '--ks-pass', 'env:STARI_SIGNING_PASSWORD', '--lineage', str(lineage),
+                    '--rotation-min-sdk-version', '28', '--v1-signing-enabled', 'false',
+                    '--v2-signing-enabled', 'false', '--v3-signing-enabled', 'true',
+                    '--v4-signing-enabled', 'false', '--out', str(signed_apk), str(unsigned_apk)], check=True)
+    return verify_release_signature(signed_apk, apksigner)
+
+
+def verify_release_signature(apk, apksigner):
+    output = subprocess.check_output([apksigner, 'verify', '--verbose', '--print-certs',
+                                      '--min-sdk-version', str(MIN_SDK), str(apk)], text=True)
+    schemes = re.findall(r'^Verified using (v[\d.]+) scheme .*: (true|false)$', output, re.MULTILINE)
+    if [scheme for scheme, enabled in schemes if enabled == 'true'] != ['v3']:
+        raise ValueError('Expected only APK Signature Scheme v3')
+    certificate = RELEASE_INFO['signingCertificateSha256']
+    digests = re.findall(r'^(?:Signer #\d+ certificate|V[\d.]+ Signer: certificate) SHA-256 digest: ([0-9a-f]{64})$',
+                         output, re.MULTILINE | re.IGNORECASE)
+    if {digest.lower() for digest in digests} != {certificate}:
+        raise ValueError('Unexpected release signing certificate')
+    output = subprocess.check_output([apksigner, 'lineage', '--in', str(apk), '--print-certs', '-v'], text=True)
+    history = re.findall(r'^Signer #\d+ in lineage certificate SHA-256 digest: ([0-9a-f]{64})$', output, re.MULTILINE)
+    installed_data = re.findall(r'^Has installed data capability: (true|false)$', output, re.MULTILINE)
+    permissions = re.findall(r'^Has permission capability\s*: (true|false)$', output, re.MULTILINE)
+    rollback = re.findall(r'^Has rollback capability\s*: (true|false)$', output, re.MULTILINE)
+    if (history != [RELEASE_INFO['previousSigningCertificateSha256'], certificate]
+            or installed_data[:1] != ['true'] or permissions[:1] != ['true'] or rollback[:1] != ['false']):
+        raise ValueError('Unexpected APK signing lineage or old certificate capabilities')
+    return certificate
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag', help='Create the source ZIP from this version’s existing Git tag')
+    parser.add_argument('--verify-only', action='store_true', help='Verify the unsigned build for CI or local checks')
     args = parser.parse_args()
     with (ROOT / 'Cargo.toml').open('rb') as source:
         backend_version = tomllib.load(source)['workspace']['package']['version']
@@ -157,7 +192,7 @@ def main():
     if args.tag:
         if args.tag != f'v{VERSION}' or not commit or dirty or git('rev-parse', f'{args.tag}^{{commit}}').strip().decode() != commit:
             raise ValueError('Tagged packaging requires a clean tree at the matching version tag')
-    apk = ANDROID / 'app/build/outputs/apk/release/app-release.apk'
+    apk = ANDROID / 'app/build/outputs/apk/release/app-release-unsigned.apk'
     metadata = json.loads(apk.with_name('output-metadata.json').read_text(encoding='utf-8'))
     elements = metadata['elements']
     if (metadata['applicationId'] != APPLICATION_ID or metadata['variantName'] != 'release'
@@ -174,11 +209,19 @@ def main():
     require_fresh(backend, list((ROOT/'crates').rglob('*.rs')) + list((ROOT/'crates').rglob('Cargo.toml'))
                   + [ROOT/'Cargo.toml',ROOT/'Cargo.lock',ROOT/'protocol/monitor.proto'])
     count = verify_apk(apk, backend)
-    signer = verify_android_package(apk)
+    build_tools = android_build_tools()
+    verify_alignment(apk, build_tools)
+    if args.verify_only:
+        print(f'Unsigned StariM RS {VERSION} verified ({count} DEX classes, 16 KiB alignment).')
+        return
     release_dir = RELEASES / VERSION
     release_dir.mkdir(parents=True, exist_ok=True)
     apk_name = f'StariM-RS-{VERSION}.apk'
-    shutil.copy2(apk, release_dir / apk_name)
+    with tempfile.TemporaryDirectory(dir=release_dir) as temporary:
+        signed_apk = Path(temporary) / apk_name
+        signer = sign_android_package(apk, signed_apk, build_tools)
+        verify_alignment(signed_apk, build_tools)
+        signed_apk.replace(release_dir / apk_name)
     source_name = f'StariM-RS-{VERSION}-source.zip'
     package_source(release_dir / source_name, args.tag)
     icon_name = 'StariM-RS-icon.png'
@@ -196,7 +239,7 @@ def main():
         (release_dir / name).write_text(contents, encoding='ascii', newline='\r\n')
     manifest = {
         'version': VERSION, 'version_code': VERSION_CODE, 'application_id': APPLICATION_ID, 'min_sdk': MIN_SDK, 'protocol': 3,
-        'variant': 'single APK, arm64, minified release, debug-signed beta',
+        'variant': 'single APK, arm64, minified release, v3 with signing lineage',
         'git_commit': commit, 'working_tree_modified': dirty, 'source_tag': args.tag, 'signer_sha256': signer,
         'verification': {'dex_defined_classes': count, 'compile_only_stubs_absent': True,
                          'backend_16k_alignment': True, 'apk_16k_alignment': True},
@@ -207,7 +250,8 @@ def main():
         path = release_dir/name
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         manifest['artifacts'].append({'file': name, 'bytes': path.stat().st_size, 'sha256': digest})
-        lines.append(f'{digest}  {name}')
+        if name != icon_name:
+            lines.append(f'{digest}  {name}')
     (release_dir/'SHA256SUMS.txt').write_text('\n'.join(lines)+'\n', encoding='utf8')
     (release_dir/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
     print(json.dumps(manifest,ensure_ascii=False,indent=2))

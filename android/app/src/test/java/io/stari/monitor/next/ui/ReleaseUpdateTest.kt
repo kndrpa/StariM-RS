@@ -6,6 +6,28 @@ import org.junit.Test
 
 class ReleaseUpdateTest {
     @Test
+    fun releaseNotesRenderMarkdownAndGitHubAlerts() {
+        val html = releaseNotesHtml(
+            """
+            # StariM RS 2.0
+
+            > [!IMPORTANT]
+            > **请先备份设置。**
+
+            - 下载 `StariM-RS.apk`，详见[发布页](https://github.com/kndrpa/StariM-RS/releases)。
+            """.trimIndent(),
+        )
+
+        assertTrue(html.contains("<h1>StariM RS 2.0</h1>"))
+        assertTrue(html.contains("markdown-alert-important"))
+        assertTrue(html.contains(">重要</p>"))
+        assertTrue(html.contains("<strong>请先备份设置。</strong>"))
+        assertTrue(html.contains("<li>下载 <tt>StariM-RS.apk</tt>"))
+        assertTrue(html.contains("""href="https://github.com/kndrpa/StariM-RS/releases""""))
+        assertFalse(html.contains("[!IMPORTANT]"))
+    }
+
+    @Test
     fun publishedVersionIsComparedNumerically() {
         assertTrue(isNewerRelease("v2.10.0", "2.9.99"))
         assertTrue(isNewerRelease("v2.0.0", "2.0.0-preview.23"))

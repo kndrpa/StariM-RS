@@ -1,7 +1,8 @@
 param(
     [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$AndroidNdk = $env:ANDROID_NDK_HOME,
-    [string]$Tag
+    [string]$Tag,
+    [switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
 $projectPath = Split-Path $PSScriptRoot -Parent
@@ -68,8 +69,23 @@ try {
         & ./gradlew.bat :app:lintRelease @gradleOptions
         if ($LASTEXITCODE) { throw 'Android lint failed' }
     } finally { Pop-Location }
-    if ($Tag) { python scripts/package.py --tag $Tag } else { python scripts/package.py }
-    if ($LASTEXITCODE) { throw 'Packaging verification failed' }
+    $packageArgs = @()
+    if ($Tag) { $packageArgs += @('--tag', $Tag) }
+    if ($VerifyOnly) { $packageArgs += '--verify-only' }
+    $localSigning = Join-Path $projectPath '.local/signing'
+    $passwordFile = Join-Path $localSigning 'password.dpapi'
+    $loadedPassword = $false
+    try {
+        if (-not $VerifyOnly -and -not $env:STARI_SIGNING_PASSWORD -and (Test-Path -LiteralPath $passwordFile)) {
+            $secure = ConvertTo-SecureString (Get-Content -LiteralPath $passwordFile -Raw).Trim()
+            $env:STARI_SIGNING_PASSWORD = [Net.NetworkCredential]::new('', $secure).Password
+            $loadedPassword = $true
+        }
+        python scripts/package.py @packageArgs
+        if ($LASTEXITCODE) { throw 'Packaging verification failed' }
+    } finally {
+        if ($loadedPassword) { Remove-Item Env:STARI_SIGNING_PASSWORD }
+    }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustFlags
     Pop-Location

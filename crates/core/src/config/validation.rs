@@ -21,6 +21,9 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
     if !(0.1..=4.0).contains(&c.power_multiplier) {
         return Err("Power multiplier must be 0.1–4".into());
     }
+    if !c.clock_pattern.is_empty() && !valid_clock_pattern(&c.clock_pattern) {
+        return Err("Invalid clock pattern".into());
+    }
     for profile in [&c.portrait_profile, &c.landscape_profile] {
         validate_display_profile(profile.as_ref().ok_or("Missing orientation layout")?)?;
     }
@@ -49,7 +52,7 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
             "battery_current" => matches!(item.unit.as_str(), "A" | "mA"),
             "battery_power" => item.unit == "W",
             "battery_temperature" | "cpu_temperature" => matches!(item.unit.as_str(), "°C" | "C"),
-            "cpu" | "gpu" | "ram" | "swap" => item.unit == "%",
+            "cpu" | "gpu" | "ram" | "swap" | "battery_level" => item.unit == "%",
             "fps" => item.unit == "fps",
             "network" => matches!(item.unit.as_str(), "auto" | "B/s" | "KB/s" | "MB/s"),
             "time" | "date" => item.unit.is_empty(),
@@ -67,6 +70,14 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn valid_clock_pattern(pattern: &str) -> bool {
+    pattern.chars().count() <= 32
+        && pattern.chars().any(|ch| "HhKkms".contains(ch))
+        && pattern
+            .chars()
+            .all(|ch| "HhKkmsa :.-/时分秒時".contains(ch))
 }
 
 fn valid_suffix(suffix: &str) -> bool {
@@ -89,6 +100,17 @@ pub fn validate_display_profile(profile: &DisplayProfile) -> Result<(), String> 
     {
         return Err("Invalid orientation layout".into());
     }
+    if [
+        profile.scale_percent,
+        profile.text_scale_percent,
+        profile.graphics_scale_percent,
+        profile.spacing_scale_percent,
+    ]
+    .into_iter()
+    .any(|scale| scale != 0 && !(50..=200).contains(&scale))
+    {
+        return Err("Scale must be 50–200%".into());
+    }
     if !profile.rows.iter().all(valid_row) {
         return Err("Invalid orientation row layout".into());
     }
@@ -105,7 +127,10 @@ pub fn validate_display_profile(profile: &DisplayProfile) -> Result<(), String> 
             ));
         }
         if item.order >= IDS.len() as u32 || !orders.insert(item.order) {
-            return Err("Orientation item order must be a permutation of 0–12".into());
+            return Err("Orientation item order must be consecutive and unique".into());
+        }
+        if item.cpu_frequency_mode > 2 || (item.id != "cpu" && item.cpu_frequency_mode != 0) {
+            return Err("Invalid CPU frequency mode".into());
         }
         if !item.charging_replaces.is_empty()
             && (!item.charging_only

@@ -42,6 +42,7 @@ pub struct Collector {
     cpu_freq: Vec<String>,
     cpu_policies: Vec<String>,
     battery_supplies: Vec<String>,
+    battery_current_units: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +128,7 @@ impl Collector {
             cpu_freq: vec![],
             cpu_policies: vec![],
             battery_supplies: vec![],
+            battery_current_units: BTreeMap::new(),
         };
         if group.is_none() || matches!(group, Some(ReaderGroup::Hardware)) {
             c.discover_gpu();
@@ -165,9 +167,9 @@ impl Collector {
             .filter(|n| n.is_finite())
     }
 
-    pub fn capabilities(&self) -> Vec<Capability> {
+    pub fn capabilities(&mut self) -> Vec<Capability> {
         let memory_available = self.read("/proc/meminfo").is_ok();
-        let battery = BatteryReadings::default();
+        let battery = BatteryReadings::with_current_unit(Some(false));
         crate::metric_ids().iter().map(|id| {
             let (available, source, detail) = match *id {
                 "cpu" => (self.read("/proc/stat").is_ok(), "/proc/stat", "CPU usage deltas; frequency from cpufreq kHz"),
@@ -201,11 +203,12 @@ impl Collector {
         ids: &[String],
         profile: &str,
         power_multiplier: f64,
+        battery_current_milliamps: Option<bool>,
         fps_source: &str,
         foreground: Option<&str>,
     ) -> Vec<Sample> {
         let memory = OnceCell::new();
-        let battery = BatteryReadings::default();
+        let battery = BatteryReadings::with_current_unit(battery_current_milliamps);
         ids.iter()
             .map(|id| {
                 let mut sample = match id.as_str() {
@@ -224,7 +227,8 @@ impl Collector {
                     "battery_temperature"
                     | "battery_voltage"
                     | "battery_current"
-                    | "battery_power" => self.battery_sample(id, power_multiplier, &battery),
+                    | "battery_power"
+                    | "battery_level" => self.battery_sample(id, power_multiplier, &battery),
                     "fps" if fps_source == "panel" => self.panel_sample(false),
                     "fps" if fps_source == "timestats" => {
                         missing("fps", "Waiting for foreground layers")

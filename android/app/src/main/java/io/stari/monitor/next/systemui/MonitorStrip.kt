@@ -13,16 +13,21 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.withSave
 import androidx.core.view.isEmpty
+import io.stari.monitor.next.layout.ClockPatterns
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.ui.MetricFormat
 import io.stari.monitor.next.ui.MetricFormat.number
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.GregorianCalendar
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+private const val SHIFT_INTERVAL_MS = 30_000L
+private const val SHIFT_LIMIT_PX = 2
 
 /** Renders the same fixed-width cells in SystemUI and in the app preview. */
 internal class MonitorStrip(context: Context) : LinearLayout(context) {
@@ -40,6 +45,22 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     private val clockDate = Date()
     private var appliedDensity = 0f
     private var appliedFontScale = 0f
+    private var visible = false
+    private var safeInsets = StripMeasure.Insets(0, 0)
+    private var shiftMargin = 0
+    private var shiftPx = 0
+    private var shiftStepPx = 1
+    private val shiftTick = object : Runnable {
+        override fun run() {
+            if (shiftMargin > 0) {
+                if (shiftPx == shiftMargin) shiftStepPx = -1
+                if (shiftPx == -shiftMargin) shiftStepPx = 1
+                shiftPx += shiftStepPx
+                positionRows()
+            }
+            postDelayed(this, SHIFT_INTERVAL_MS)
+        }
+    }
 
     private val density get() = resources.displayMetrics.density
 
@@ -57,6 +78,10 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         val reuse = appliedDensity == density && appliedFontScale == fontScale && previous != null &&
             previous.sameStripStyle(value) && (next == profile || moveExistingCells(next))
         config = value
+        if (previous?.burnInShift != value.burnInShift) {
+            requestLayout()
+            scheduleShift()
+        }
         if (reuse) return
 
         appliedDensity = density
@@ -72,10 +97,10 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         for ((index, layouts) in rows.withIndex()) {
             val style = DisplayProfiles.rowStyle(next, index)
             val row = StripRow(context)
-            row.setPadding(0, dp(1), 0, dp(1))
+            row.setPadding(0, space(1f), 0, space(1f))
             row.offsetX = rowOffset(style)
             addView(row, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = if (index == 0) 0 else dp(next.rowSpacingDp)
+                topMargin = if (index == 0) 0 else space(next.rowSpacingDp)
             })
             for (layout in layouts) {
                 val item = items.getValue(layout.id)
@@ -92,17 +117,20 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     private fun Monitor.Configuration.sameStripStyle(other: Monitor.Configuration): Boolean =
         this === other || (bold == other.bold && cpuBarColored == other.cpuBarColored &&
             gpuBarColored == other.gpuBarColored && clock24H == other.clock24H &&
-            clockSeconds == other.clockSeconds && dateYear == other.dateYear &&
+            clockSeconds == other.clockSeconds && clockPattern == other.clockPattern && dateYear == other.dateYear &&
             dateMonth == other.dateMonth && dateDay == other.dateDay && itemsList == other.itemsList)
 
     private fun moveExistingCells(next: Monitor.DisplayProfile): Boolean {
-        if (profile.itemsCount != next.itemsCount) return false
+        if (profile.itemsCount != next.itemsCount || profile.scalePercent != next.scalePercent ||
+            profile.textScalePercent != next.textScalePercent || profile.graphicsScalePercent != next.graphicsScalePercent
+        ) return false
         for (index in 0 until next.itemsCount) {
             val before = profile.getItems(index)
             val after = next.getItems(index)
             if (before.id != after.id || before.enabled != after.enabled || before.order != after.order ||
                 before.showBar != after.showBar || before.showUsage != after.showUsage ||
-                before.showFrequency != after.showFrequency || before.showFrequencyUnit != after.showFrequencyUnit
+                before.showFrequency != after.showFrequency || before.showFrequencyUnit != after.showFrequencyUnit ||
+                before.cpuFrequencyMode != after.cpuFrequencyMode
             ) return false
         }
         for (index in 0 until childCount) {
@@ -115,7 +143,9 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             val row = getChildAt(index) as StripRow
             val style = DisplayProfiles.rowStyle(next, index)
             row.offsetX = rowOffset(style)
-            if (index > 0) setMargins(row, top = dp(next.rowSpacingDp))
+            val verticalPadding = space(1f)
+            if (row.paddingTop != verticalPadding) row.setPadding(0, verticalPadding, 0, verticalPadding)
+            if (index > 0) setMargins(row, top = space(next.rowSpacingDp))
             for (child in 1 until row.childCount) setMargins(row.getChildAt(child), left = itemSpacing(style))
         }
         for (item in next.itemsList) cells[item.id]?.position(item)
@@ -127,39 +157,81 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec).takeUnless { MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED }
-        val safe = StripMeasure.insets(width, dp(profile.safeLeftDp), dp(profile.safeRightDp))
-        if (paddingLeft != safe.left || paddingRight != safe.right) setPadding(safe.left, 0, safe.right, 0)
+        safeInsets = StripMeasure.insets(width, dp(profile.safeLeftDp), dp(profile.safeRightDp))
+        val safeWidth = width?.minus(safeInsets.left + safeInsets.right)
+        // Measure rows inside the travel margin, but clip drawing at the actual safe area.
+        shiftMargin = if (config?.burnInShift == true) {
+            safeWidth?.let { ((it - 1) / 2).coerceIn(0, SHIFT_LIMIT_PX) } ?: SHIFT_LIMIT_PX
+        } else 0
+        shiftPx = shiftPx.coerceIn(-shiftMargin, shiftMargin)
+        val left = safeInsets.left + shiftMargin
+        val right = safeInsets.right + shiftMargin
+        if (paddingLeft != left || paddingRight != right) setPadding(left, 0, right, 0)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        positionRows()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (visible == isVisible) return
+        visible = isVisible
+        scheduleShift()
+    }
+
+    override fun onDetachedFromWindow() {
+        visible = false
+        scheduleShift()
+        super.onDetachedFromWindow()
+    }
+
+    fun setHostAlpha(value: Float) {
+        val wasShowing = alpha > 0f
+        alpha = value
+        if (wasShowing != (alpha > 0f)) scheduleShift()
+    }
+
+    private fun scheduleShift() {
+        removeCallbacks(shiftTick)
+        if (visible && alpha > 0f && config?.burnInShift == true) {
+            postDelayed(shiftTick, SHIFT_INTERVAL_MS)
+        } else {
+            shiftStepPx = 1
+            if (shiftPx != 0) {
+                shiftPx = 0
+                positionRows()
+            }
+        }
+    }
+
+    private fun positionRows() {
         for (index in 0 until childCount) {
             val row = getChildAt(index) as StripRow
-            row.translationX = StripMeasure.rowOffset(
-                row.offsetX,
-                (paddingLeft - row.left).takeIf { paddingLeft > 0 },
-                (width - paddingRight - row.right).takeIf { paddingRight > 0 },
-            ).toFloat()
+            val left = (paddingLeft - row.left).takeIf { paddingLeft > 0 }
+            val right = (width - paddingRight - row.right).takeIf { paddingRight > 0 }
+            row.translationX = (StripMeasure.rowOffset(row.offsetX, left, right) + shiftPx).toFloat()
         }
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        if (paddingLeft == 0 && paddingRight == 0) {
+        if (safeInsets.left == 0 && safeInsets.right == 0) {
             super.dispatchDraw(canvas)
             return
         }
         canvas.withSave {
             if (getClipBounds(drawingBounds)) {
-                if (paddingLeft > 0) drawingBounds.left = maxOf(drawingBounds.left, paddingLeft)
-                if (paddingRight > 0) drawingBounds.right = minOf(drawingBounds.right, width - paddingRight)
+                if (safeInsets.left > 0) drawingBounds.left = maxOf(drawingBounds.left, safeInsets.left)
+                if (safeInsets.right > 0) drawingBounds.right = minOf(drawingBounds.right, width - safeInsets.right)
                 clipRect(drawingBounds)
             }
             super.dispatchDraw(this)
         }
     }
 
-    private fun itemSpacing(row: Monitor.Row): Int = dp(row.itemSpacingDp)
+    private fun itemSpacing(row: Monitor.Row): Int = space(row.itemSpacingDp)
 
     private fun setMargins(view: View, top: Int = 0, left: Int = 0, right: Int = 0) {
         val params = view.layoutParams as LayoutParams
@@ -214,8 +286,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         val locale = Locale.getDefault()
         val zone = TimeZone.getDefault()
         if (locale != clockLocale) {
-            val timePattern = (if (setting.clock24H) "HH:mm" else "hh:mm") +
-                (if (setting.clockSeconds) ":ss" else "") + (if (setting.clock24H) "" else " a")
+            val timePattern = ClockPatterns.pattern(setting)
             val datePattern = buildList {
                 if (setting.dateYear) add("yyyy")
                 if (setting.dateMonth) add("MM")
@@ -237,7 +308,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     }
 
     private fun text(valueSp: Float, bold: Boolean, probe: String? = null): TextView = TextView(context).apply {
-        textSize = valueSp.coerceIn(5f, 32f)
+        textSize = valueSp * scale(profile.textScalePercent)
         setTypeface(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
         isSingleLine = true
         includeFontPadding = true
@@ -255,6 +326,12 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         }
         view.alpha = alpha
     }
+
+    private fun scale(componentPercent: Int): Float =
+        (profile.scalePercent.takeUnless { it == 0 } ?: 100) / 100f *
+            (componentPercent.takeUnless { it == 0 } ?: 100) / 100f
+
+    private fun space(value: Float): Int = dp(value * scale(profile.spacingScalePercent))
 
     private fun dp(value: Int) = dp(value.toFloat())
     private fun dp(value: Float) = (value * density).roundToInt()
@@ -286,12 +363,13 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             label?.let {
-                addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(1) })
+                addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { rightMargin = space(1f) })
             }
             if (bars != null) {
-                val barWidth = if (cpu) 24 else 5
+                val graphicScale = scale(profile.graphicsScalePercent)
+                val barWidth = if (cpu) 24f else 5f
                 val barHeight = maxOf(5f, item.valueSp * 6f / 7f)
-                addView(bars, LayoutParams(dp(barWidth), dp(barHeight)))
+                addView(bars, LayoutParams(dp(barWidth * graphicScale).coerceAtLeast(1), dp(barHeight * graphicScale).coerceAtLeast(1)))
             }
             usage?.let(::addView)
             frequency?.let { addView(it.view, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)) }
@@ -310,8 +388,9 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
                 frequency != null -> next.barUsageGapDp + next.usageFrequencyGapDp
                 else -> 0f
             }
-            bars?.let { setMargins(it, left = dp(2), right = dp(gap)) }
-            if (frequency != null && usage != null) setMargins(frequency.view, left = dp(next.usageFrequencyGapDp))
+            label?.let { setMargins(it, right = space(1f)) }
+            bars?.let { setMargins(it, left = space(2f), right = space(gap)) }
+            if (frequency != null && usage != null) setMargins(frequency.view, left = space(next.usageFrequencyGapDp))
         }
 
         fun tint(radius: Float, shadow: Int) {
@@ -380,7 +459,8 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         private val symbols = mutableListOf<TextView>()
         private val probe = numberProbe(if (cpu) 9999 else 999, item.decimals)
         private val first = text(item.valueSp, bold, probe)
-        private val last = if (cpu) text(item.valueSp, bold, probe) else null
+        private val mode = if (cpu) layout.cpuFrequencyMode else 1
+        private val last = if (mode == 0) text(item.valueSp, bold, probe) else null
         val view = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(symbol("(", bold))
@@ -410,7 +490,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
 
         fun update(sample: Monitor.Sample?, placeholder: String, alpha: Float) {
             val reading = sample?.takeIf(MetricFormat::hasFrequency)
-            val firstValue = reading?.let { number(if (last == null) it.maximum else it.minimum, item.decimals) }
+            val firstValue = reading?.let { number(if (mode == 1) it.maximum else it.minimum, item.decimals) }
                 ?: placeholder
             show(first, firstValue, alpha)
             last?.let { show(it, reading?.let { rate -> number(rate.maximum, item.decimals) }.orEmpty(), alpha) }
@@ -424,6 +504,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     private fun valueProbe(item: Monitor.Item, config: Monitor.Configuration): String {
         val value = when (item.id) {
             "ram", "swap" -> number(999.0, item.decimals)
+            "battery_level" -> number(100.0, item.decimals)
             "battery_temperature", "cpu_temperature", "battery_power" -> number(99.9, item.decimals)
             "battery_voltage" -> number(if (item.unit == "mV") 9999.0 else 9.99, item.decimals)
             "battery_current" -> number(if (item.unit == "mA") 9999.0 else 9.99, item.decimals)
@@ -431,7 +512,14 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             else -> numberProbe(9999, item.decimals)
         }
         return when (item.id) {
-            "time" -> (if (config.clockSeconds) "00:00:00" else "00:00") + if (config.clock24H) "" else " PM"
+            "time" -> if (config.clockPattern.isEmpty()) {
+                (if (config.clockSeconds) "00:00:00" else "00:00") + if (config.clock24H) "" else " PM"
+            } else {
+                val formatter = SimpleDateFormat(ClockPatterns.pattern(config), Locale.getDefault())
+                listOf(11, 23).map { hour ->
+                    formatter.format(GregorianCalendar(2000, 0, 1, hour, 59, 59).time)
+                }.maxBy { it.length }
+            }
             "date" -> "0000/00/00"
             "battery_power" -> (if (item.decimals == 3) "+99.99" else "-$value") + MetricFormat.suffix(item)
             "battery_current" -> "-$value" + MetricFormat.suffix(item)
@@ -496,19 +584,21 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (values.isEmpty()) return
-            val gap = resources.displayMetrics.density * .5f
-            val barWidth = maxOf(1f, (width - gap * (values.size - 1)) / values.size)
+            val spacePerBar = width.toFloat() / values.size
+            val gap = minOf(resources.displayMetrics.density * .5f, spacePerBar / 2f)
+            val barWidth = (width - gap * (values.size - 1)) / values.size
             for ((index, value) in values.withIndex()) {
                 val x = index * (barWidth + gap)
+                val right = minOf(width.toFloat(), x + barWidth)
                 val usage = value.coerceIn(0.0, 100.0).toFloat()
                 paint.color = (tint and 0xFFFFFF) or 0x40000000
-                canvas.drawRect(x, 0f, x + barWidth, height.toFloat(), paint)
+                canvas.drawRect(x, 0f, right, height.toFloat(), paint)
                 paint.color = when {
                     !colored -> tint
                     usage >= 85f -> 0xFFEA4335.toInt()
                     else -> 0xFF4285F4.toInt()
                 }
-                canvas.drawRect(x, height * (1 - usage / 100), x + barWidth, height.toFloat(), paint)
+                canvas.drawRect(x, height * (1 - usage / 100), right, height.toFloat(), paint)
             }
         }
     }

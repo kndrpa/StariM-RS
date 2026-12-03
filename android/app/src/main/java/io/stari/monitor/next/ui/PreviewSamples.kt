@@ -76,6 +76,7 @@ private fun previewSample(id: String, now: Long, power: Double, charging: Boolea
         "battery_temperature" -> sample.setValue(wave(32.0, 43.0, .15)).setUnit("°C")
         "cpu_temperature" -> sample.setValue(wave(38.0, 72.0, .27)).setUnit("°C")
         "battery_voltage" -> sample.setValue(wave(3.84, 4.19, .11)).setUnit("V")
+        "battery_level" -> sample.setValue(if (charging) 76.0 else 68.0).setUnit("%")
         "battery_current" -> sample.setValue(batteryCurrent()).setUnit("A")
         "battery_power" -> sample.setValue(batteryCurrent() * wave(3.84, 4.19, .11) * power).setUnit("W")
         "fps" -> sample.setValue(wave(48.0, 120.0, .77, 1.0)).setUnit("fps")

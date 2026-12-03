@@ -6,10 +6,10 @@ pub const DEFAULT_INTERVAL_MS: u32 = 1_000;
 pub fn default_config() -> Configuration {
     let labels = [
         "CPU", "GPU", "内存", "ZRAM", "温度", "功耗", "电压", "电流", "FPS", "Tc", "N", " 时间",
-        " ",
+        " ", "电量",
     ];
     let units = [
-        "%", "%", "%", "%", "°C", "W", "V", "A", "fps", "°C", "auto", "", "",
+        "%", "%", "%", "%", "°C", "W", "V", "A", "fps", "°C", "auto", "", "", "%",
     ];
     let mut config = Configuration {
         schema_version: CONFIG_SCHEMA_VERSION,
@@ -18,6 +18,7 @@ pub fn default_config() -> Configuration {
         show_portrait: true,
         show_landscape: true,
         show_screen_off: false,
+        burn_in_shift: false,
         text_colors: None,
         bold: true,
         items: IDS
@@ -45,6 +46,8 @@ pub fn default_config() -> Configuration {
         gpu_profile: "auto".into(),
         fps_source: String::new(),
         power_multiplier: 1.0,
+        battery_current_milliamps: None,
+        clock_pattern: String::new(),
         clock_seconds: true,
         clock_24h: true,
         date_year: true,
@@ -70,6 +73,7 @@ pub fn default_config() -> Configuration {
         "battery_current",
         "cpu_temperature",
         "network",
+        "battery_level",
     ];
     let mut portrait = DisplayProfile {
         offset_x_dp: -5,
@@ -98,7 +102,11 @@ pub fn default_config() -> Configuration {
                 show_bar: matches!(id, "cpu" | "gpu"),
                 show_usage: matches!(id, "cpu" | "gpu"),
                 show_frequency: matches!(id, "cpu" | "gpu"),
-                bar_usage_gap_dp: if id == "cpu" { 1.5 } else { 2.0 },
+                bar_usage_gap_dp: match id {
+                    "cpu" => 1.5,
+                    "battery_level" => 0.0,
+                    _ => 2.0,
+                },
                 ..Default::default()
             })
             .collect(),

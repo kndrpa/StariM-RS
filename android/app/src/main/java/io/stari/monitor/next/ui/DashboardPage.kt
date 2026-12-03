@@ -43,8 +43,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,22 +54,23 @@ import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.data.ConnectionStatus
 import io.stari.monitor.next.data.MonitorState
 import io.stari.monitor.next.diagnostics.HostStatus
+import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
+import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.protocol.Monitor
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 @Composable
 internal fun Dashboard(
     config: Monitor.Configuration, state: State<MonitorState>, connection: ConnectionStatus,
     visible: Boolean, simulated: State<Map<String, Monitor.Sample>>?,
-    previewShowing: Boolean? = null, onRestartSystemUi: (() -> Unit)? = null,
+    module: SystemUiModuleStatus, reloadNeedsRecovery: Boolean, reloading: Boolean, restarting: Boolean,
+    onReload: () -> Unit, onRestartSystemUi: () -> Unit,
+    previewShowing: Boolean? = null,
     dark: Boolean = isSystemInDarkTheme(), layout: HomeLayout = HomeLayout(),
     onOpenPermissions: () -> Unit,
-    update: ReleaseUpdate?,
-    onError: (String) -> Unit,
 ) {
     val now = SystemClock.elapsedRealtime()
     val simulating = previewShowing != null
@@ -120,7 +119,14 @@ internal fun Dashboard(
     }
     val hostStatus = HostStatus.resolve(host, connection.connected, now)
     val hostCurrent = !hostExpired && hostStatus.current
+    val backendReady by remember(state) {
+        derivedStateOf { state.value.snapshot?.isReloadBackendReady() == true }
+    }
     val status = when {
+        !simulating && reloading -> DashboardStatus.RELOADING
+        !simulating && restarting -> DashboardStatus.RESTARTING
+        !simulating && (reloadNeedsRecovery || module.restartSuggested) -> DashboardStatus.RESTART_REQUIRED
+        !simulating && module.canReload -> DashboardStatus.RELOAD_REQUIRED
         !config.enabled -> DashboardStatus.OFF
         previewShowing == true -> DashboardStatus.PREVIEW
         previewShowing == false -> DashboardStatus.HIDDEN
@@ -129,26 +135,25 @@ internal fun Dashboard(
         hostCurrent -> DashboardStatus.HIDDEN
         else -> DashboardStatus.WAITING_CONNECTION
     }
-    var waitedForHost by remember(status) { mutableStateOf(false) }
-    val showHintAt = remember(status) { now + 6_000 }
-    LaunchedEffect(status, visible, lifecycle) {
-        if (visible && status == DashboardStatus.WAITING_HOST) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                delay((showHintAt - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-                waitedForHost = true
-            }
-        }
+    val actionLabel = when (status) {
+        DashboardStatus.RELOAD_REQUIRED, DashboardStatus.RELOADING -> "重新加载"
+        DashboardStatus.RESTART_REQUIRED, DashboardStatus.RESTARTING -> "重启 SystemUI"
+        else -> null
     }
     val compact = layout.compact
     val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
     val spacing = if (compact) 8.dp else if (material) 16.dp else 12.dp
-    val statusHeight = (if (compact) 120.dp else 156.dp) * LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val cardHeight = when {
+        actionLabel != null -> if (compact) 152.dp else 164.dp
+        compact -> 120.dp
+        else -> 156.dp
+    }
+    val statusHeight = cardHeight * LocalDensity.current.fontScale.coerceAtLeast(1f)
     val contentMargin = if (material && !compact) 16.dp else 12.dp
     LazyColumn(modifier = Modifier.appPageScroll(),
         contentPadding = appListPadding(contentMargin, if (compact) 4.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(spacing), overscrollEffect = appOverscrollEffect()) {
         item {
-            ReleaseUpdateCard(update, onError)
             Row(horizontalArrangement = Arrangement.spacedBy(spacing), verticalAlignment = Alignment.Top) {
                 DashboardStatusCard(
                     status = status,
@@ -159,9 +164,12 @@ internal fun Dashboard(
                     },
                     dark = dark,
                     compact = compact,
-                    showRestartHint = status == DashboardStatus.WAITING_HOST &&
-                        (waitedForHost || hostStatus == HostStatus.VERSION_MISMATCH),
-                    onRestart = onRestartSystemUi,
+                    actionLabel = actionLabel,
+                    actionEnabled = connection.connected && (status == DashboardStatus.RESTART_REQUIRED ||
+                        (status == DashboardStatus.RELOAD_REQUIRED && backendReady)),
+                    onAction = if (status == DashboardStatus.RELOAD_REQUIRED || status == DashboardStatus.RELOADING) {
+                        onReload
+                    } else onRestartSystemUi,
                     modifier = Modifier.weight(2f).height(statusHeight),
                 )
                 Column(Modifier.weight(1f).height(statusHeight).clickable(onClickLabel = "权限与设备", onClick = onOpenPermissions),
@@ -229,6 +237,10 @@ private enum class DashboardStatus(val title: String) {
     HIDDEN("未显示"),
     WAITING_HOST("等待 SystemUI"),
     WAITING_CONNECTION("等待连接"),
+    RELOAD_REQUIRED("待重新加载"),
+    RELOADING("正在重载"),
+    RESTART_REQUIRED("需要重启"),
+    RESTARTING("正在重启"),
 }
 
 @Composable
@@ -237,15 +249,11 @@ private fun DashboardStatusCard(
     gpuMode: String,
     dark: Boolean,
     compact: Boolean,
-    showRestartHint: Boolean,
-    onRestart: (() -> Unit)?,
+    actionLabel: String?,
+    actionEnabled: Boolean,
+    onAction: () -> Unit,
     modifier: Modifier,
 ) {
-    val playClick = LocalClickSound.current
-    val action: (() -> Unit)? = onRestart?.let { restart -> { playClick(); restart() } }
-    val cardModifier = if (action == null) modifier else modifier.semantics {
-        onClick(label = "重启 SystemUI", action = null)
-    }
     val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
     val colors = MiuixTheme.colorScheme
     val materialColors = MaterialTheme.colorScheme
@@ -299,23 +307,22 @@ private fun DashboardStatusCard(
                         fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, color = foreground, maxLines = 1)
                 }
                 Spacer(Modifier.weight(1f))
-                Text(if (showRestartHint && action != null) "点此重启 SystemUI" else "版本 v${BuildConfig.VERSION_NAME}",
-                    fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
-                    color = foreground.copy(alpha = .75f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (actionLabel != null) {
+                    TextButton(actionLabel, onAction, enabled = actionEnabled)
+                } else {
+                    Text("版本 v${BuildConfig.VERSION_NAME}", fontSize = 12.sp, lineHeight = 16.sp,
+                        fontWeight = FontWeight.Medium, color = foreground.copy(alpha = .75f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
     if (material) {
-        val shape = MaterialTheme.shapes.large
-        if (action == null) Surface(cardModifier, shape = shape, color = background, content = content)
-        else Surface(action, cardModifier, shape = shape, color = background, content = content)
+        Surface(modifier, shape = MaterialTheme.shapes.large, color = background, content = content)
     } else {
         MiuixCard(
-            modifier = cardModifier,
+            modifier = modifier,
             colors = CardDefaults.defaultColors(color = background),
-            onClick = action,
-            showIndication = action != null,
-            pressFeedbackType = PressFeedbackType.Tilt,
         ) { content() }
     }
 }

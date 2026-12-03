@@ -170,7 +170,7 @@ fn read_record(path: &Path) -> io::Result<StoredSettings> {
         .map_err(|error| invalid_data(error.to_string()))?;
     let config = record
         .config
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| invalid_data("Stored configuration is missing"))?;
     if config.schema_version > stari_core::CONFIG_SCHEMA_VERSION {
         return Err(io::Error::new(
@@ -178,7 +178,11 @@ fn read_record(path: &Path) -> io::Result<StoredSettings> {
             "Stored configuration is from a newer version",
         ));
     }
+    stari_core::add_battery_level(config);
     stari_core::validate_config(config).map_err(invalid_data)?;
+    if let Some(checkpoint) = record.checkpoint.as_mut() {
+        stari_core::add_battery_level(checkpoint);
+    }
     if record
         .checkpoint
         .as_ref()

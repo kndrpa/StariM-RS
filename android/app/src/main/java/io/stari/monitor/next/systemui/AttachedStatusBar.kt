@@ -49,7 +49,7 @@ internal class AttachedStatusBar(
             alpha *= view.alpha
             view = view.parent as? View
         }
-        monitor.alpha = alpha
+        monitor.setHostAlpha(alpha)
         monitor.translationY = (anchorTop - hostTop + offset).toFloat()
     }
 

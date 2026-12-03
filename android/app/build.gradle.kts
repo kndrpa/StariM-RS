@@ -94,6 +94,7 @@ val bundleProjectLicense = tasks.register<BundleProjectLicense>("bundleProjectLi
 
 android {
     namespace = "io.stari.monitor.next"
+    buildToolsVersion = "37.0.0"
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
@@ -107,18 +108,10 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
     buildTypes {
-        debug {
-            // Exercise release shrinker rules in emulator-only smoke activities.
-            isMinifyEnabled = providers.gradleProperty("stari.minifiedSmoke").orNull == "true"
-            isDebuggable = !isMinifyEnabled
-            if (isMinifyEnabled) proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-        }
         release {
             ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
-            // The current beta uses the local debug certificate for upgrade compatibility.
-            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -159,6 +152,8 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-blur-android:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-nav-android:$miuixVersion")
     implementation("com.google.protobuf:protobuf-javalite:4.36.2")
+    implementation("org.commonmark:commonmark:0.33.0")
+    implementation("org.commonmark:commonmark-ext-gfm-alerts:0.33.0")
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
     testImplementation("junit:junit:4.13.2")

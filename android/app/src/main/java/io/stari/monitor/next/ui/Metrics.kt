@@ -6,7 +6,7 @@ import io.stari.monitor.next.protocol.Monitor
 object Metrics {
     val names = linkedMapOf("cpu" to "CPU", "gpu" to "GPU", "ram" to "内存", "swap" to "交换空间",
         "battery_temperature" to "电池温度", "battery_power" to "电池功率", "battery_voltage" to "电池电压",
-        "battery_current" to "电池电流", "fps" to "应用帧率", "cpu_temperature" to "CPU 温度", "network" to "网络速率",
+        "battery_current" to "电池电流", "battery_level" to "电池电量", "fps" to "应用帧率", "cpu_temperature" to "CPU 温度", "network" to "网络速率",
         "time" to "时间", "date" to "日期")
     internal val diagnosticIds = names.keys - setOf("time", "date")
     fun name(id: String) = names[id] ?: id

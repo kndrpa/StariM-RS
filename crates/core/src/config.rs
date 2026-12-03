@@ -20,7 +20,39 @@ const IDS: &[&str] = &[
     "network",
     "time",
     "date",
+    "battery_level",
 ];
+
+// RC1 used the same schema with one fewer metric. Preserve old settings and restore points.
+pub fn add_battery_level(config: &mut stari_protocol::wire::Configuration) {
+    let previous_count = IDS.len() - 1;
+    if config.schema_version != CONFIG_SCHEMA_VERSION
+        || config.items.len() != previous_count
+        || config.items.iter().any(|item| item.id == "battery_level")
+        || ![&config.portrait_profile, &config.landscape_profile]
+            .iter()
+            .all(|profile| {
+                profile.as_ref().is_some_and(|profile| {
+                    profile.items.len() == previous_count
+                        && profile.items.iter().all(|item| item.id != "battery_level")
+                })
+            })
+    {
+        return;
+    }
+    let mut defaults = default_config();
+    config.items.push(defaults.items.pop().unwrap());
+    for profile in [&mut config.portrait_profile, &mut config.landscape_profile]
+        .into_iter()
+        .flatten()
+    {
+        profile.items.push(stari_protocol::wire::ItemLayout {
+            id: "battery_level".into(),
+            order: previous_count as u32,
+            ..Default::default()
+        });
+    }
+}
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
@@ -76,6 +108,55 @@ mod tests {
         config.landscape_profile.as_mut().unwrap().items[index].charging_replaces =
             "battery_current".into();
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn burn_in_shift_round_trips_and_defaults_off_in_existing_backups() {
+        let mut config = default_config();
+        assert!(!config.burn_in_shift);
+        config.burn_in_shift = true;
+        let exported = export_config(&config).unwrap();
+        assert!(import_config(&exported).unwrap().burn_in_shift);
+
+        let mut existing: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        existing["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("burn_in_shift");
+        assert!(!import_config(&existing.to_string()).unwrap().burn_in_shift);
+    }
+
+    #[test]
+    fn rc1_backup_keeps_existing_items_and_layout() {
+        let mut expected = default_config();
+        expected.items[0].label = "自定义 CPU".into();
+        expected.portrait_profile.as_mut().unwrap().offset_x_dp = 19;
+        let mut rc1: serde_json::Value =
+            serde_json::from_str(&export_config(&expected).unwrap()).unwrap();
+        let config = &mut rc1["config"];
+        config["items"].as_array_mut().unwrap().pop();
+        for orientation in ["portrait_profile", "landscape_profile"] {
+            config[orientation]["items"].as_array_mut().unwrap().pop();
+        }
+        let restored = import_config(&rc1.to_string()).unwrap();
+        assert_eq!(restored, expected);
+    }
+
+    #[test]
+    fn battery_current_unit_round_trips_with_auto_as_the_missing_value() {
+        let mut config = default_config();
+        for unit in [None, Some(false), Some(true)] {
+            config.battery_current_milliamps = unit;
+            let backup = export_config(&config).unwrap();
+            assert_eq!(
+                backup.contains("\"battery_current_milliamps\""),
+                unit.is_some()
+            );
+            assert_eq!(
+                import_config(&backup).unwrap().battery_current_milliamps,
+                unit
+            );
+        }
     }
 
     #[test]

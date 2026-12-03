@@ -49,7 +49,6 @@ internal fun AboutPage(model: MonitorViewModel, onOpenFeedback: () -> Unit, onOp
     val uriHandler = LocalUriHandler.current
     val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
     val checkingUpdate by model.checkingUpdate.collectAsStateWithLifecycle()
-    val update by model.manualUpdate.collectAsStateWithLifecycle()
     LazyColumn(
         modifier = Modifier.appPageScroll(),
         contentPadding = preferenceListPadding(),
@@ -98,7 +97,6 @@ internal fun AboutPage(model: MonitorViewModel, onOpenFeedback: () -> Unit, onOp
             }
         }
     }
-    ReleaseUpdateDialog(update, model::dismissManualUpdate, model::showError)
 }
 
 private const val NOTICES_FILE = "licenses/THIRD_PARTY_NOTICES.txt"

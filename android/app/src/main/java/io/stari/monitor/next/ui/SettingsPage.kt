@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.ScreenshotMonitor
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material.icons.rounded.ViewCompact
 import androidx.compose.runtime.Composable
@@ -78,6 +79,13 @@ internal fun SettingsPage(
                 switch("开启监视器", config?.enabled == true, icon = Icons.Rounded.DisplaySettings, enabled = canEdit) {
                     model.change { setEnabled(it) }
                 }
+                switch(
+                    "监视条微移防烧屏", config?.burnInShift == true,
+                    summary = "每 30 秒移 1 像素，左右往返。",
+                    icon = Icons.Rounded.SwapHoriz, enabled = canEdit,
+                ) {
+                    model.change { setBurnInShift(it) }
+                }
                 switch("主页监视器", config?.homeEnabled == true, icon = Icons.Rounded.Dashboard, enabled = canEdit) {
                     model.change { setHomeEnabled(it) }
                 }
@@ -106,7 +114,7 @@ internal fun SettingsPage(
         }
         add {
             PreferenceGroup("工具") {
-                arrow("数据来源与校准", summary = "GPU、帧率、电池功耗倍率", icon = Icons.Rounded.Memory, onClick = onOpenDataSources)
+                arrow("数据来源与校准", summary = "GPU、帧率、电池校准", icon = Icons.Rounded.Memory, onClick = onOpenDataSources)
                 arrow("备份与恢复", icon = Icons.Rounded.Save, onClick = onOpenBackup)
                 arrow("诊断信息", icon = Icons.Rounded.BugReport, onClick = onOpenDiagnostics)
             }
@@ -123,7 +131,7 @@ internal fun SettingsPage(
         }
         add {
             PreferenceGroup {
-                switch("启动时检查更新", checkUpdates, summary = "检查 GitHub 上的正式版和预发布版",
+                switch("启动时检查更新", checkUpdates, summary = "发现新正式版或预发布版时弹窗提醒",
                     icon = Icons.Rounded.Update, onCheckedChange = onCheckUpdatesChange)
                 arrow("关于", icon = Icons.Rounded.Info, onClick = onOpenAbout)
             }
@@ -172,6 +180,7 @@ internal fun SettingsPage(
 }
 
 private val gpuProfiles = listOf("auto" to "自动", "mtk" to "联发科", "qualcomm" to "高通")
+private val batteryCurrentUnits = listOf(null to "自动", false to "微安（µA）", true to "毫安（mA）")
 
 @Composable
 internal fun DataSourcesPage(config: Monitor.Configuration?, canEdit: Boolean, model: MonitorViewModel) {
@@ -180,7 +189,7 @@ internal fun DataSourcesPage(config: Monitor.Configuration?, canEdit: Boolean, m
         verticalArrangement = Arrangement.spacedBy(14.dp), overscrollEffect = appOverscrollEffect(),
     ) {
         if (!canEdit) {
-            item { Panel { Hint("连接 Root 后可调整数据源和电池功耗倍率。") } }
+            item { Panel { Hint("连接 Root 后可调整数据源和电池校准。") } }
         }
         if (config != null) {
             item {
@@ -205,6 +214,15 @@ internal fun DataSourcesPage(config: Monitor.Configuration?, canEdit: Boolean, m
             }
             item {
                 PreferenceGroup("电池校准") {
+                    val currentUnit = config.batteryCurrentMilliamps.takeIf { config.hasBatteryCurrentMilliamps() }
+                    choice("电流上报单位", batteryCurrentUnits.map { it.second },
+                        batteryCurrentUnits.indexOfFirst { it.first == currentUnit }, enabled = canEdit,
+                        summary = if (currentUnit == null) "根据电池读数自动判断" else null) { index ->
+                        model.change {
+                            val milliamps = batteryCurrentUnits[index].first
+                            if (milliamps == null) clearBatteryCurrentMilliamps() else setBatteryCurrentMilliamps(milliamps)
+                        }
+                    }
                     item {
                         DraftField("电池功耗倍率", config.powerMultiplier.toString(), canEdit, numeric = true,
                             valid = { it.toDoubleOrNull()?.let { value -> value in 0.1..4.0 } == true },

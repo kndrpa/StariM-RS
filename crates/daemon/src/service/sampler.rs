@@ -54,6 +54,7 @@ pub struct Finished {
 pub(super) struct SamplingInputs {
     gpu_profile: String,
     power_multiplier: f64,
+    battery_current_milliamps: Option<bool>,
     fps_source: String,
 }
 
@@ -62,6 +63,7 @@ impl From<&w::Configuration> for SamplingInputs {
         Self {
             gpu_profile: config.gpu_profile.clone(),
             power_multiplier: config.power_multiplier,
+            battery_current_milliamps: config.battery_current_milliamps,
             fps_source: config.fps_source.clone(),
         }
     }
@@ -71,7 +73,11 @@ impl SamplingInputs {
     fn matches(&self, metric: &str, config: &w::Configuration) -> bool {
         match metric {
             "gpu" => self.gpu_profile == config.gpu_profile,
-            "battery_power" => self.power_multiplier == config.power_multiplier,
+            "battery_power" => {
+                self.power_multiplier == config.power_multiplier
+                    && self.battery_current_milliamps == config.battery_current_milliamps
+            }
+            "battery_current" => self.battery_current_milliamps == config.battery_current_milliamps,
             "fps" => self.fps_source == config.fps_source,
             _ => true,
         }
@@ -141,6 +147,7 @@ fn worker(lane: Lane) -> WorkerStart {
                     &job.ids,
                     &job.inputs.gpu_profile,
                     job.inputs.power_multiplier,
+                    job.inputs.battery_current_milliamps,
                     &job.inputs.fps_source,
                     foreground,
                 );

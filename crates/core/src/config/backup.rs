@@ -25,11 +25,12 @@ pub fn import_config(json: &str) -> Result<Configuration, String> {
     if json.len() > MAX_BACKUP_BYTES {
         return Err("Configuration backup exceeds 128 KiB".into());
     }
-    let backup: Backup<Configuration> =
+    let mut backup: Backup<Configuration> =
         serde_json::from_str(json).map_err(|error| format!("Invalid backup: {error}"))?;
     if backup.format != FORMAT {
         return Err("Unsupported backup format".into());
     }
+    super::add_battery_level(&mut backup.config);
     validate_config(&backup.config)?;
     Ok(backup.config)
 }

@@ -18,8 +18,6 @@ RootService 在独立 Root 进程中加载 Rust，`crates/core/src/readers.rs` �
 
 频率和占用独立标记可用性，合法 0 保留。拒绝 NaN、越界值和不符合格式的频率，避免按数值大小猜单位。不会把 OPP 表或任意文件中的最后一个数字冒充当前频率。诊断里的 source 提供真正选中的路径。
 
-GED 诊断样本的频率为 `44 130000`，占用为 `34 0 66`，符合上述解析格式。节点按顺序读取，各项数值对应不同采样时刻。实际显示和持续采样仍待真机验证。
-
 ## 与原版比较
 
 已核对旧项目 `GpuRootReader.java`、`GpuCollectorWorker.java`、`RootShell.java` 的实际代码。

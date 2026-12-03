@@ -46,11 +46,13 @@ import io.stari.monitor.next.diagnostics.RecordingSettings
 import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
 import io.stari.monitor.next.diagnostics.displayContext
 import io.stari.monitor.next.diagnostics.displayModeName
+import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.diagnostics.metricNames
 import io.stari.monitor.next.protocol.Monitor
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
@@ -83,36 +85,28 @@ internal fun DiagnosticsPage(
     reloading: Boolean,
     restarting: Boolean,
     reloadNeedsRecovery: Boolean,
-    diagnosticMetrics: Set<String>,
+    readingsExpanded: Boolean,
+    onReadingsExpanded: (Boolean) -> Unit,
+    loadFpsSummary: suspend () -> List<FpsSummary>,
     settings: RecordingSettings,
     incidentAt: Long,
     collecting: Boolean,
     captureBusy: Boolean,
-    onSaveMetrics: (Set<String>) -> Unit,
     onCapture: (Boolean, RecordingSettings?) -> Unit,
     onMarkIncident: (String, Long, Long) -> Unit,
     onCopy: () -> Unit,
     onExport: () -> Unit,
     onShare: () -> Unit,
     onOpenFeedback: () -> Unit,
-    onObserveModule: suspend () -> Unit,
     onReload: () -> Unit,
     onRestartSystemUi: () -> Unit,
     onUseAutomaticFps: () -> Unit,
     onRefresh: () -> Unit,
     onRetry: () -> Unit,
 ) {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var moduleRefresh by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(lifecycle, moduleRefresh, reloading) {
-        if (!reloading) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            onObserveModule()
-        }
-    }
     val backend = snapshot.backend
     val connection = snapshot.connection
-    val backendReady = connection.connected && backend?.backendVersion == BuildConfig.VERSION_NAME &&
-        backend.sessionId.isNotBlank() && backend.hasConfig()
+    val backendReady = connection.connected && backend?.isReloadBackendReady() == true
     val canReload = module.canReload && backendReady && !reloadNeedsRecovery && !reloading && !restarting
     val moduleLabel = if (reloading) "正在重新加载" else module.label
     val recording = backend?.takeIf {
@@ -121,9 +115,8 @@ internal fun DiagnosticsPage(
     }
     var showStatus by rememberSaveable { mutableStateOf(false) }
     var selectedMetric by rememberSaveable { mutableStateOf<String?>(null) }
-    var showMetricPicker by rememberSaveable { mutableStateOf(false) }
     var captureDraft by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    var showAllReadings by rememberSaveable { mutableStateOf(false) }
+    var showFpsSummary by rememberSaveable { mutableStateOf(false) }
     var incidentDraft by rememberSaveable { mutableStateOf<String?>(null) }
     var incidentWall by rememberSaveable { mutableLongStateOf(0L) }
     var incidentBoot by rememberSaveable { mutableLongStateOf(0L) }
@@ -146,6 +139,7 @@ internal fun DiagnosticsPage(
             DiagnosticRecords(
                 snapshot, recording, incidentAt, captureBusy,
                 onStartCapture = { captureDraft = it }, onStopCapture = { onCapture(it, null) },
+                onSummary = { showFpsSummary = true },
                 onMarkIncident = {
                     incidentWall = System.currentTimeMillis()
                     incidentBoot = SystemClock.elapsedRealtime()
@@ -167,38 +161,23 @@ internal fun DiagnosticsPage(
             }
         }
         item("readings") {
-            PreferenceGroup("实时读数") {
-                Metrics.diagnosticIds.filter { it in diagnosticMetrics }.forEach { id ->
-                    arrow(Metrics.name(id), summary = snapshot.reading(snapshot.state.samples[id]).description) {
-                        selectedMetric = id
-                    }
-                }
-                arrow("自选指标") { showMetricPicker = true }
-            }
-        }
-        item("all-readings") {
             PreferenceGroup {
-                arrow("全部读数", expanded = showAllReadings) { showAllReadings = !showAllReadings }
+                arrow("实时读数", expanded = readingsExpanded) { onReadingsExpanded(!readingsExpanded) }
             }
         }
-        if (showAllReadings) {
-            item("all-readings-content") {
+        if (readingsExpanded) {
+            item("readings-content") {
                 DiagnosticReadings(snapshot) { selectedMetric = it }
             }
         }
     }
 
-    if (showMetricPicker) {
-        DiagnosticMetricPicker(diagnosticMetrics, { showMetricPicker = false }) {
-            onSaveMetrics(it)
-            showMetricPicker = false
-        }
+    if (showFpsSummary) {
+        FpsSummaryDialog(loadFpsSummary) { showFpsSummary = false }
     }
     if (showStatus) {
-        DiagnosticStatusDialog(snapshot, moduleLabel, onDismiss = { showStatus = false }, onRefresh = {
-            moduleRefresh++
-            if (connection.connected) onRefresh()
-        }, refreshEnabled = !reloading) {
+        DiagnosticStatusDialog(snapshot, moduleLabel, onDismiss = { showStatus = false },
+            onRefresh = onRefresh, refreshEnabled = !reloading) {
             if (!connection.connected) {
                 ConnectionActionButton("重试连接", onClick = onRetry,
                     connecting = connection.connecting, enabled = !reloading)
@@ -287,21 +266,17 @@ private fun DiagnosticStatusDialog(
 private fun DiagnosticReadings(snapshot: DiagnosticSnapshot, onOpenMetric: (String) -> Unit) {
     val samples = snapshot.state.samples
     val capabilities = snapshot.backend?.capabilitiesList.orEmpty().associateBy { it.metricId }
-    val ids = (capabilities.keys + samples.keys) - setOf("fps", "time", "date")
-
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        if (ids.isEmpty()) {
-            Panel("数据源") { Hint("连接 Root 后可查看数据源和最近读数。") }
-        } else {
-            PreferenceGroup("硬件与系统") {
-                (Metrics.names.keys.filter { it in ids } + (ids - Metrics.names.keys).sorted()).forEach { id ->
-                    val capability = capabilities[id]
-                    val reading = snapshot.reading(samples[id])
-                    val status = if (reading.sample == null && capability != null) {
-                        if (capability.available) "数据源可用" else "数据源不可用"
-                    } else reading.description
-                    arrow(Metrics.name(id), summary = status) { onOpenMetric(id) }
+        PreferenceGroup("硬件与系统") {
+            Metrics.diagnosticIds.filter { it != "fps" }.forEach { id ->
+                val capability = capabilities[id]
+                val reading = snapshot.reading(samples[id])
+                val status = if (reading.sample != null) reading.description else when {
+                    !snapshot.connection.connected -> "等待 Root 连接"
+                    capability?.available == false -> "数据源不可用"
+                    else -> "等待采样"
                 }
+                arrow(Metrics.name(id), summary = status) { onOpenMetric(id) }
             }
         }
         PreferenceGroup("帧率") {
@@ -320,6 +295,7 @@ private fun DiagnosticRecords(
     captureBusy: Boolean,
     onStartCapture: (Boolean) -> Unit,
     onStopCapture: (Boolean) -> Unit,
+    onSummary: () -> Unit,
     onMarkIncident: () -> Unit,
 ) {
     val connected = snapshot.connection.connected
@@ -358,6 +334,7 @@ private fun DiagnosticRecords(
             }, enabled = connected && !captureBusy && !detailed) {
             if (quick) onStopCapture(false) else onStartCapture(false)
         }
+        arrow("帧率记录摘要", enabled = connected && recording == null && !captureBusy, onClick = onSummary)
         arrow("标记问题", summary = marker?.let { "最近一次 · $it" }, onClick = onMarkIncident)
     }
 }
@@ -403,25 +380,6 @@ private fun DiagnosticCaptureDialog(
                     insideMargin = PaddingValues(vertical = 12.dp),
                     onSelectedIndexChange = { playClick(); content = contents[it] },
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DiagnosticMetricPicker(
-    metrics: Set<String>,
-    onDismiss: () -> Unit,
-    onSave: (Set<String>) -> Unit,
-) {
-    var draft by rememberSaveable { mutableStateOf(ArrayList(metrics)) }
-    WindowDialog(show = true, title = "自选指标", onDismissRequest = onDismiss,
-        confirmText = "保存", onConfirm = { onSave(draft.toSet()) }) {
-        Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-            Metrics.diagnosticIds.forEach { id ->
-                SwitchPreference(Metrics.name(id), checked = id in draft) { checked ->
-                    draft = ArrayList(if (checked) draft + id else draft - id)
-                }
             }
         }
     }

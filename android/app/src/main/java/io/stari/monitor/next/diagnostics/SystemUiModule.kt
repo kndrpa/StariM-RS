@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 
@@ -28,6 +29,9 @@ internal data class SystemUiModuleStatus(
     val restartSuggested: Boolean = false,
     val pid: Int? = null,
 )
+
+internal fun Monitor.State.isReloadBackendReady(): Boolean =
+    backendVersion == BuildConfig.VERSION_NAME && sessionId.isNotBlank() && hasConfig()
 
 /** The service SDK requires one listener for the entire app process. */
 internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
@@ -104,8 +108,10 @@ internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
             HookedTarget.State.STALE -> when {
                 loaded < ReloadContract.FIRST_RELOADABLE_BUILD ->
                     SystemUiModuleStatus("仍在运行旧版 · $loaded · 需重启 SystemUI", restartSuggested = true)
-                loaded >= BuildConfig.VERSION_CODE ->
+                loaded > BuildConfig.VERSION_CODE ->
                     SystemUiModuleStatus("需重启系统界面 · $loaded", restartSuggested = true)
+                loaded == BuildConfig.VERSION_CODE.toLong() ->
+                    SystemUiModuleStatus("同版本已重新安装 · $loaded", canReload = true)
                 else -> SystemUiModuleStatus("仍在运行旧版 · $loaded", canReload = true)
             }
         }
@@ -114,13 +120,17 @@ internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
 
     suspend fun status(context: Context): SystemUiModuleStatus = withContext(Dispatchers.IO) { lookup(context).first }
 
-    // The framework service can stay bound while SystemUI exits and reloads the module.
-    fun observeStatus(context: Context) = combine(services, flow {
-        while (true) {
-            emit(Unit)
-            delay(3_000)
-        }
-    }) { _, _ -> status(context) }.distinctUntilChanged()
+    fun observeStatus(context: Context, poll: Boolean) = if (poll) {
+        // The service can stay bound while SystemUI exits and reloads the module.
+        combine(services, flow {
+            while (true) {
+                emit(Unit)
+                delay(3_000)
+            }
+        }) { _, _ -> status(context) }.distinctUntilChanged()
+    } else {
+        services.map { status(context) }.distinctUntilChanged()
+    }
 
     suspend fun reload(
         context: Context,

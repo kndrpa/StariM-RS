@@ -148,7 +148,24 @@ internal fun AppearancePage(value: AppAppearance, dark: Boolean, onChange: (AppA
         }
     }
     ScaleDialog(scaleDialog, value.scale, onDismiss = { scaleDialog = false }) { onChange(value.copy(scale = it)) }
-    WindowDialog(show = bottomSize && floating, title = "底栏尺寸", dismissText = "完成", onDismissRequest = { bottomSize = false }) {
+    val canResetBottomSize = value.bottomWidthDp != AppAppearance.DEFAULT_BOTTOM_WIDTH ||
+        value.bottomHeightDp != AppAppearance.DEFAULT_BOTTOM_HEIGHT ||
+        value.bottomGap != AppAppearance.DEFAULT_BOTTOM_GAP
+    WindowDialog(
+        show = bottomSize && floating,
+        title = "底栏尺寸",
+        dismissText = "完成",
+        onDismissRequest = { bottomSize = false },
+        confirmText = "重置尺寸",
+        confirmEnabled = canResetBottomSize,
+        onConfirm = {
+            onChange(value.copy(
+                bottomWidthDp = AppAppearance.DEFAULT_BOTTOM_WIDTH,
+                bottomHeightDp = AppAppearance.DEFAULT_BOTTOM_HEIGHT,
+                bottomGap = AppAppearance.DEFAULT_BOTTOM_GAP,
+            ))
+        },
+    ) {
         AppearanceSlider("底栏宽度", value.bottomWidthDp, AppAppearance.BOTTOM_WIDTH_RANGE, "dp") {
             onChange(value.copy(bottomWidthDp = it))
         }

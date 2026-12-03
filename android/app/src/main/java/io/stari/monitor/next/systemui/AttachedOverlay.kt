@@ -41,7 +41,7 @@ internal class AttachedOverlay private constructor(
                     title = "StariM RS"
                 }
                 monitor.translationY = 0f
-                monitor.alpha = 1f
+                monitor.setHostAlpha(1f)
                 try {
                     windows.addView(monitor, params)
                     return AttachedOverlay(windows, monitor, params)

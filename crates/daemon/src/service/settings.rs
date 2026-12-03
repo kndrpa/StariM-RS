@@ -223,6 +223,8 @@ async fn commit(
     let u = s.users.get_mut(&user).unwrap();
     let gpu_changed = u.config.gpu_profile != config.gpu_profile;
     let power_changed = u.config.power_multiplier != config.power_multiplier;
+    let current_unit_changed =
+        u.config.battery_current_milliamps != config.battery_current_milliamps;
     let fps_changed = u.config.fps_source != config.fps_source;
     let changed = [
         ("monitor", u.config.enabled != config.enabled),
@@ -251,10 +253,11 @@ async fn commit(
     .filter_map(|(name, changed)| changed.then_some(name))
     .collect::<Vec<_>>();
     let current_values = json!({"enabled": config.enabled, "mode": config.display_mode,
-        "fps_source": config.fps_source, "gpu_profile": config.gpu_profile, "power_multiplier": config.power_multiplier});
+        "fps_source": config.fps_source, "gpu_profile": config.gpu_profile, "power_multiplier": config.power_multiplier, "battery_current_milliamps": config.battery_current_milliamps});
     for (id, changed) in [
         ("gpu", gpu_changed),
-        ("battery_power", power_changed),
+        ("battery_power", power_changed || current_unit_changed),
+        ("battery_current", current_unit_changed),
         ("fps", fps_changed),
     ] {
         if changed {
@@ -277,10 +280,11 @@ async fn commit(
             "operation": operation, "revision": next_revision, "previous_revision": revision,
             "fps_source_changed": fps_changed, "gpu_source_changed": gpu_changed,
             "power_multiplier_changed": power_changed,
+            "battery_current_unit_changed": current_unit_changed,
             "changed": changed, "current": current_values,
         }),
     );
-    if gpu_changed || power_changed || fps_changed {
+    if gpu_changed || power_changed || current_unit_changed || fps_changed {
         for peer in s.peers.values().filter(|p| p.user == user) {
             peer.telemetry.send_replace(None);
         }

@@ -118,6 +118,9 @@ message Configuration {
   bool gpu_bar_colored = 28;
   string fps_source = 29; // "" (auto) | "task" | "panel" | "timestats" | "fpsgo"
   MonitorTextColors text_colors = 30;
+  bool burn_in_shift = 31;
+  optional bool battery_current_milliamps = 32; // Absent = auto, false = µA, true = mA.
+  string clock_pattern = 33; // Empty uses the existing clock switches.
 }
 message MonitorTextColors {
   optional uint32 light = 1; // Absent follows the SystemUI tint.
@@ -138,6 +141,10 @@ message DisplayProfile {
   reserved 7;
   uint32 safe_left_dp = 8;
   uint32 safe_right_dp = 9;
+  uint32 scale_percent = 10; // Zero uses 100%.
+  uint32 text_scale_percent = 11;
+  uint32 graphics_scale_percent = 12;
+  uint32 spacing_scale_percent = 13;
 }
 message ItemLayout {
   string id = 1;
@@ -154,6 +161,7 @@ message ItemLayout {
   reserved 12 to 15;
   bool charging_only = 16;
   string charging_replaces = 17; // Empty adds the item in its own slot.
+  uint32 cpu_frequency_mode = 18; // 0 range, 1 maximum, 2 minimum.
 }
 message Item {
   string id = 1;

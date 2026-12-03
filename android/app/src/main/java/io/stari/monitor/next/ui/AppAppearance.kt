@@ -67,11 +67,11 @@ internal data class AppAppearance(
         .put("sounds", sounds).put("haptics", haptics)
 
     companion object {
-        private const val DEFAULT_BOTTOM_WIDTH = 256
-        private const val DEFAULT_BOTTOM_HEIGHT = 64
+        const val DEFAULT_BOTTOM_WIDTH = 256
+        const val DEFAULT_BOTTOM_HEIGHT = 64
         val BOTTOM_WIDTH_RANGE = 176..320
         val BOTTOM_HEIGHT_RANGE = 58..76
-        private const val DEFAULT_BOTTOM_GAP = 12
+        const val DEFAULT_BOTTOM_GAP = 12
         private const val DEFAULT_CUSTOM_ACCENT = "#2877ED"
 
         val accentPattern = Regex("#[0-9a-fA-F]{6}")

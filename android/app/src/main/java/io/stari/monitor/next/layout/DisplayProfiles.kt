@@ -80,7 +80,7 @@ object DisplayProfiles {
     }
 
     fun editRow(profile: Monitor.DisplayProfile.Builder, index: Int, transform: Monitor.Row.Builder.() -> Unit) {
-        if (index !in 0..12) return
+        if (index !in 0 until profile.itemsCount) return
         while (profile.rowsCount <= index) profile.addRows(defaultRow)
         profile.setRows(index, profile.getRows(index).toBuilder().apply(transform))
     }

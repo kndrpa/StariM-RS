@@ -89,7 +89,10 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
@@ -201,9 +204,8 @@ private fun MonitorApplication(
     }
     val state = model.state.collectAsStateWithLifecycle()
     val connection by model.connection.collectAsStateWithLifecycle()
-    var checkUpdates by remember(preferences) { mutableStateOf(preferences.getBoolean("check_updates", true)) }
+    var checkUpdates by remember(preferences) { mutableStateOf(preferences.getBoolean(CHECK_UPDATES_PREF, true)) }
     val releaseUpdate by model.releaseUpdate.collectAsStateWithLifecycle()
-    val appUpdate = releaseUpdate.takeIf { checkUpdates }
     LaunchedEffect(checkUpdates) {
         if (checkUpdates) model.checkForUpdate()
     }
@@ -255,6 +257,8 @@ private fun MonitorApplication(
     var restartSystemUi by rememberSaveable { mutableStateOf(false) }
     val reloadingMonitor by model.reloadingMonitor.collectAsStateWithLifecycle()
     val restartingSystemUi by model.restartingSystemUi.collectAsStateWithLifecycle()
+    val module by model.systemUiModule.collectAsStateWithLifecycle()
+    val recoveryPid by model.reloadRecoveryPid.collectAsStateWithLifecycle()
     val requestSystemUiRestart = {
         if (!reloadingMonitor && !restartingSystemUi) restartSystemUi = true
     }
@@ -266,7 +270,20 @@ private fun MonitorApplication(
     val mainPages = rememberSaveableStateHolder()
     val homeVisible = atMain && tab == 0
     val diagnosticsVisible = backStack.lastOrNull() == AppRoute.DIAGNOSTICS
-    val diagnosticMetrics by model.diagnosticMetrics.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val observeHomeModule = homeVisible && !simulating
+    val pollModule = diagnosticsVisible || restartingSystemUi ||
+        (observeHomeModule && (module.canReload || module.restartSuggested || recoveryPid != null))
+    val observeModule = pollModule || observeHomeModule
+    var moduleRefresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lifecycle, observeModule, pollModule, reloadingMonitor, moduleRefresh, connection.connected) {
+        if (observeModule && !reloadingMonitor) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                model.observeSystemUiModule(pollModule)
+            }
+        }
+    }
+    var diagnosticReadingsExpanded by remember(diagnosticsVisible) { mutableStateOf(false) }
     val visibleHomeMetrics = remember(homeVisible, homeLayout) {
         if (homeVisible) homeLayout.visibleMetrics() else emptySet()
     }
@@ -292,11 +309,9 @@ private fun MonitorApplication(
         pageAnimation = animation
         animation.start()
     }
-    LaunchedEffect(visibleHomeMetrics, diagnosticsVisible, diagnosticMetrics, simulating) {
+    LaunchedEffect(visibleHomeMetrics, diagnosticsVisible, diagnosticReadingsExpanded, simulating) {
         model.setVisibleReadings(if (simulating) emptySet() else visibleHomeMetrics,
-            diagnosticsVisible && !simulating,
-            if (diagnosticsVisible) diagnosticMetrics else emptySet(),
-        )
+            diagnosticsVisible && diagnosticReadingsExpanded && !simulating)
     }
     LaunchedEffect(tab, options.rememberPage) {
         if (options.rememberPage) preferences.edit { putInt("last_page", tab) }
@@ -414,7 +429,7 @@ private fun MonitorApplication(
                                                         checkUpdates = checkUpdates,
                                                         onCheckUpdatesChange = {
                                                             checkUpdates = it
-                                                            preferences.edit { putBoolean("check_updates", it) }
+                                                            preferences.edit { putBoolean(CHECK_UPDATES_PREF, it) }
                                                         },
                                                         preview = simulating,
                                                         previewCharging = previewCharging,
@@ -424,13 +439,15 @@ private fun MonitorApplication(
                                                         model::setPreview.takeIf { model.supportsPreview },
                                                         onRestartSystemUi = if (page == 0) requestSystemUiRestart else null,
                                                         onOpenPermissions = if (page == 0) ({ open(AppRoute.PERMISSIONS) }) else null,
-                                                        update = appUpdate.takeIf { page == 0 }, onError = model::showError)
+                                                    )
                                                     page == 0 -> Dashboard(
                                                         config, state, connection, homeVisible, simulated,
+                                                        module = module, reloadNeedsRecovery = recoveryPid != null,
+                                                        reloading = reloadingMonitor, restarting = restartingSystemUi,
                                                         previewShowing = preview?.let { stripProfile != null },
-                                                        onRestartSystemUi = requestSystemUiRestart, dark = dark, layout = homeLayout,
+                                                        onReload = model::reloadMonitor, onRestartSystemUi = requestSystemUiRestart,
+                                                        dark = dark, layout = homeLayout,
                                                         onOpenPermissions = { open(AppRoute.PERMISSIONS) },
-                                                        update = appUpdate, onError = model::showError,
                                                     )
                                                     else -> DisplayPage(config, connection.connected || simulating, model)
                                                 }
@@ -500,8 +517,6 @@ private fun MonitorApplication(
                                         AppRoute.PROJECT_LICENSE, AppRoute.NOTICES ->
                                             LicenseTextPage(thirdParty = route == AppRoute.NOTICES)
                                         AppRoute.DIAGNOSTICS -> {
-                                            val module by model.systemUiModule.collectAsStateWithLifecycle()
-                                            val recoveryPid by model.reloadRecoveryPid.collectAsStateWithLifecycle()
                                             val diagnosticBusy by model.diagnosticBusy.collectAsStateWithLifecycle()
                                             val captureBusy by model.fpsCaptureBusy.collectAsStateWithLifecycle()
                                             val settings by model.recordingSettings.collectAsStateWithLifecycle()
@@ -509,10 +524,12 @@ private fun MonitorApplication(
                                             DiagnosticsPage(
                                                 snapshot = rememberDiagnosticSnapshot(state.value, connection, simulating),
                                                 module = module, reloading = reloadingMonitor, restarting = restartingSystemUi,
-                                                reloadNeedsRecovery = recoveryPid != null, diagnosticMetrics = diagnosticMetrics,
+                                                reloadNeedsRecovery = recoveryPid != null,
+                                                readingsExpanded = diagnosticReadingsExpanded,
+                                                onReadingsExpanded = { diagnosticReadingsExpanded = it },
+                                                loadFpsSummary = model::loadFpsSummary,
                                                 settings = settings, incidentAt = incidentAt,
                                                 collecting = diagnosticBusy, captureBusy = captureBusy,
-                                                onSaveMetrics = model::saveDiagnosticMetrics,
                                                 onCapture = model::setFpsCapture, onMarkIncident = model::markIncident,
                                                 onCopy = {
                                                     model.copyDiagnosticSummary { summary ->
@@ -523,11 +540,14 @@ private fun MonitorApplication(
                                                 onExport = { model.diagnostics(share = false) },
                                                 onShare = { model.diagnostics(share = true) },
                                                 onOpenFeedback = ::openFeedback,
-                                                onObserveModule = model::observeSystemUiModule,
                                                 onReload = model::reloadMonitor,
                                                 onRestartSystemUi = requestSystemUiRestart,
                                                 onUseAutomaticFps = { model.change { clearFpsSource() } },
-                                                onRefresh = model::refresh, onRetry = model::retry,
+                                                onRefresh = {
+                                                    moduleRefresh++
+                                                    if (connection.connected) model.refresh()
+                                                },
+                                                onRetry = model::retry,
                                             )
                                         }
                                     }
@@ -556,7 +576,7 @@ private fun MonitorApplication(
             model.restartSystemUi()
         },
     )
-
+    ReleaseUpdateDialog(releaseUpdate.takeUnless { restartSystemUi }, model::dismissReleaseUpdate, model::showError)
 }
 
 private enum class AppRoute(val title: String) : NavKey {
@@ -597,8 +617,6 @@ private fun SetupPage(
     onPreviewChange: ((Boolean) -> Unit)?,
     onRestartSystemUi: (() -> Unit)?,
     onOpenPermissions: (() -> Unit)?,
-    update: ReleaseUpdate?,
-    onError: (String) -> Unit,
 ) {
     val horizontalPadding = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) 16.dp else 20.dp
     LazyColumn(
@@ -608,10 +626,7 @@ private fun SetupPage(
         overscrollEffect = appOverscrollEffect(),
     ) {
         if (onOpenPermissions != null) item {
-            Column {
-                ReleaseUpdateCard(update, onError)
-                PreferenceGroup { arrow("权限与设备", onClick = onOpenPermissions) }
-            }
+            PreferenceGroup { arrow("权限与设备", onClick = onOpenPermissions) }
         }
         item {
             Panel {

@@ -7,7 +7,6 @@ import android.os.SystemClock
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.data.BackendException
 import io.stari.monitor.next.data.MonitorRepository
 import io.stari.monitor.next.diagnostics.AppTimeline
@@ -18,6 +17,7 @@ import io.stari.monitor.next.diagnostics.RecordingSettings
 import io.stari.monitor.next.diagnostics.SystemUiModule
 import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
 import io.stari.monitor.next.diagnostics.confirmsReload
+import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.layout.DisplayProfiles
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.root.RootBackendManager
@@ -62,9 +62,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private var checkedForUpdate = false
     private val _checkingUpdate = MutableStateFlow(false)
     internal val checkingUpdate = _checkingUpdate.asStateFlow()
-    private var showUpdateResult = false
-    private val _manualUpdate = MutableStateFlow<ReleaseUpdate?>(null)
-    internal val manualUpdate = _manualUpdate.asStateFlow()
+    private var manualUpdateRequested = false
     private val changes = Channel<suspend () -> Unit>(Channel.BUFFERED)
     private val appearancePreferences = application.getSharedPreferences("appearance", 0)
     private val _localSettings = MutableStateFlow(LocalSettings(
@@ -89,17 +87,6 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private val diagnosticPreferences = application.getSharedPreferences("diagnostic", 0)
     private val _recordingSettings = MutableStateFlow(RecordingSettings.read(diagnosticPreferences))
     internal val recordingSettings = _recordingSettings.asStateFlow()
-    private val _diagnosticMetrics = MutableStateFlow(
-        diagnosticPreferences.getStringSet("visible_metrics", emptySet()).orEmpty().intersect(Metrics.diagnosticIds)
-    )
-    internal val diagnosticMetrics = _diagnosticMetrics.asStateFlow()
-
-    internal fun saveDiagnosticMetrics(metrics: Set<String>) {
-        val valid = metrics.intersect(Metrics.diagnosticIds)
-        diagnosticPreferences.edit { putStringSet("visible_metrics", valid) }
-        _diagnosticMetrics.value = valid
-    }
-
     private val _incidentAt = MutableStateFlow(diagnosticPreferences.getLong("incident_at", 0L))
     val incidentAt = _incidentAt.asStateFlow()
     val supportsPreview = Build.HARDWARE in setOf("ranchu", "goldfish") ||
@@ -162,35 +149,34 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         _localSettings.value = LocalSettings(options ?: current.appearance, home ?: current.home)
     }
     internal fun checkForUpdate(manual: Boolean = false) {
-        if (manual) showUpdateResult = true
+        if (manual) manualUpdateRequested = true
         if (_checkingUpdate.value || (!manual && checkedForUpdate)) return
         _checkingUpdate.value = true
         viewModelScope.launch {
             try {
                 val update = withContext(Dispatchers.IO) { readReleaseUpdate() }
                 checkedForUpdate = true
-                _releaseUpdate.value = update
-                if (showUpdateResult) {
-                    if (update != null) _manualUpdate.value = update
-                    else pendingMessages.trySend("当前已是最新版本")
+                if (manualUpdateRequested || appearancePreferences.getBoolean(CHECK_UPDATES_PREF, true)) {
+                    _releaseUpdate.value = update
                 }
+                if (manualUpdateRequested && update == null) pendingMessages.trySend("当前已是最新版本")
             } catch (_: IOException) {
-                if (showUpdateResult) showError("检查更新失败，请稍后重试")
+                if (manualUpdateRequested) showError("检查更新失败，请稍后重试")
             } catch (_: JSONException) {
-                if (showUpdateResult) showError("检查更新失败，请稍后重试")
+                if (manualUpdateRequested) showError("检查更新失败，请稍后重试")
             } finally {
-                showUpdateResult = false
+                manualUpdateRequested = false
                 _checkingUpdate.value = false
             }
         }
     }
 
-    internal fun dismissManualUpdate() {
-        _manualUpdate.value = null
+    internal fun dismissReleaseUpdate() {
+        _releaseUpdate.value = null
     }
     fun stop() { cancelLayoutPreview(); repository.stop() }
-    internal fun setVisibleReadings(home: Set<String>, diagnostics: Boolean, diagnosticMetrics: Set<String>) =
-        repository.setVisibleReadings(home, diagnostics, diagnosticMetrics)
+    internal fun setVisibleReadings(home: Set<String>, diagnostics: Boolean) =
+        repository.setVisibleReadings(home, if (diagnostics) Metrics.diagnosticIds else emptySet())
     internal fun showError(message: String) {
         pendingMessages.trySend(message)
     }
@@ -206,8 +192,8 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     fun refresh() = enqueue { repository.refresh() }
     fun retry() = repository.retry()
 
-    internal suspend fun observeSystemUiModule() {
-        SystemUiModule.observeStatus(getApplication()).collect(::updateSystemUiModule)
+    internal suspend fun observeSystemUiModule(poll: Boolean) {
+        SystemUiModule.observeStatus(getApplication(), poll).collect(::updateSystemUiModule)
     }
 
     private fun updateSystemUiModule(status: SystemUiModuleStatus) {
@@ -221,7 +207,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         val backend = state.value.snapshot ?: return
         if (_reloadingMonitor.value || _restartingSystemUi.value || _reloadRecoveryPid.value != null ||
             !_systemUiModule.value.canReload || !connection.value.connected ||
-            backend.backendVersion != BuildConfig.VERSION_NAME || backend.sessionId.isBlank() || !backend.hasConfig()
+            !backend.isReloadBackendReady()
         ) return
         _reloadingMonitor.value = true
         viewModelScope.launch {
@@ -297,6 +283,16 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                 })
             } finally { _fpsCaptureBusy.value = false }
         }
+    }
+
+    internal suspend fun loadFpsSummary(): List<FpsSummary> = try {
+        val capture = repository.fpsCapture(Monitor.FpsCaptureAction.FPS_CAPTURE_GET)
+        if (capture.active) emptyList() else summarizeFps(capture.pointsList)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        DiagnosticLog.error("capture", "Failed to read FPS summary", error)
+        throw error
     }
 
     internal fun copyDiagnosticSummary(onCopy: (String) -> Unit) {
@@ -465,6 +461,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         when (id) {
             "cpu" -> setCpuBarColored(defaults.cpuBarColored)
             "gpu" -> setGpuBarColored(defaults.gpuBarColored)
+            "time" -> clearClockPattern().setClock24H(defaults.clock24H).setClockSeconds(defaults.clockSeconds)
         }
         val index = itemsList.indexOfFirst { it.id == id }
         if (index >= 0) defaults.itemsList.firstOrNull { it.id == id }?.let { item ->

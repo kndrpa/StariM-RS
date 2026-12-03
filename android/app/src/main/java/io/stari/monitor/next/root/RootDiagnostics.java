@@ -117,7 +117,7 @@ final class RootDiagnostics {
 
         var battery = new ArrayList<String>();
         for (String supply : List.of("battery", "bms")) {
-            for (String field : List.of("status", "temp", "voltage_now", "current_now")) {
+            for (String field : List.of("status", "temp", "voltage_now", "current_now", "capacity")) {
                 battery.add("/sys/class/power_supply/" + supply + "/" + field);
             }
         }

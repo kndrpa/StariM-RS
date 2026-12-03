@@ -11,7 +11,18 @@ const VOLTAGE_UV: RangeInclusive<f64> = 0.0..=20_000_000.0;
 pub(super) struct BatteryReadings {
     temperature: OnceCell<Option<(f64, String)>>,
     voltage: OnceCell<Option<(f64, String)>>,
+    level: OnceCell<Option<(f64, String)>>,
+    current_milliamps: Option<bool>,
     current: OnceCell<Option<CurrentReading>>,
+}
+
+impl BatteryReadings {
+    pub(super) fn with_current_unit(current_milliamps: Option<bool>) -> Self {
+        Self {
+            current_milliamps,
+            ..Self::default()
+        }
+    }
 }
 
 struct CurrentReading {
@@ -90,7 +101,7 @@ impl Collector {
     }
 
     pub(super) fn battery_sample(
-        &self,
+        &mut self,
         id: &str,
         multiplier: f64,
         readings: &BatteryReadings,
@@ -104,6 +115,7 @@ impl Collector {
                 1_000_000.0,
                 VOLTAGE_UV,
             ),
+            "battery_level" => (&readings.level, "capacity", "%", 1.0, 0.0..=100.0),
             _ => return self.battery_load(id, multiplier, readings),
         };
         let Some((raw, path)) = reading.get_or_init(|| self.battery_value(field, range, None))
@@ -118,17 +130,54 @@ impl Collector {
         s
     }
 
-    fn battery_load(&self, id: &str, multiplier: f64, readings: &BatteryReadings) -> Sample {
-        let Some(CurrentReading { raw, path, status }) =
-            readings.current.get_or_init(|| self.battery_current())
-        else {
+    fn auto_current_milliamps(&mut self, current: &CurrentReading) -> bool {
+        let magnitude = current.raw.abs();
+        let learned = self.battery_current_units.get(&current.path).copied();
+        let status = current.status.as_ref().map(|(value, _)| value.as_str());
+        // Allow a higher battery current while fast charging.
+        let max_milliamps = if status == Some("Charging") {
+            30_000.0
+        } else {
+            12_000.0
+        };
+        // The kernel ABI uses µA. Keep that unit once the mA interpretation
+        // would exceed the current limit, even if later readings become small.
+        if magnitude > max_milliamps {
+            if learned != Some(false) {
+                self.battery_current_units
+                    .insert(current.path.clone(), false);
+            }
+            return false;
+        }
+        if let Some(milliamps) = learned {
+            return milliamps;
+        }
+        if matches!(status, Some("Charging" | "Discharging")) && magnitude >= 100.0 {
+            self.battery_current_units
+                .insert(current.path.clone(), true);
+            return true;
+        }
+        false
+    }
+
+    fn battery_load(&mut self, id: &str, multiplier: f64, readings: &BatteryReadings) -> Sample {
+        let Some(current) = readings.current.get_or_init(|| self.battery_current()) else {
             return missing(
                 id,
                 "No usable power_supply current_now and battery status pair",
             );
         };
+        let CurrentReading { raw, path, status } = current;
         let mut s = base(id, "A", path);
-        s.value = raw / 1_000_000.0;
+        let milliamps = readings
+            .current_milliamps
+            .unwrap_or_else(|| self.auto_current_milliamps(current));
+        let (scale, unit) = if milliamps {
+            (1_000.0, "mA")
+        } else {
+            (1_000_000.0, "µA")
+        };
+        s.value = raw / scale;
         match status.as_ref().map(|(value, _)| value.as_str()) {
             Some("Charging") => s.value = s.value.abs(),
             Some("Discharging") => s.value = -s.value.abs(),
@@ -136,12 +185,15 @@ impl Collector {
         }
         s.detail = if let Some((status, source)) = status {
             format!(
-                "status={status} ({source}), raw current={raw} µA, signed current={} A",
+                "status={status} ({source}), raw current={raw} {unit}, signed current={} A",
                 s.value
             )
         } else {
             "Current is zero, battery direction unavailable".into()
         };
+        if readings.current_milliamps.is_none() && status.is_some() {
+            s.detail.push_str(", unit selection=auto");
+        }
         if id == "battery_power" {
             let current_supply = supply_path(path);
             let paired_voltage = readings
@@ -192,6 +244,7 @@ mod tests {
         fs::write(dir.join("current_now"), "1500000").unwrap();
         fs::write(dir.join("voltage_now"), "4000000").unwrap();
         fs::write(dir.join("temp"), "325").unwrap();
+        fs::write(dir.join("capacity"), "64").unwrap();
         let mut c = Collector::at(root.clone());
         let samples = c.sample(
             &[
@@ -199,10 +252,12 @@ mod tests {
                 "battery_temperature",
                 "battery_current",
                 "battery_voltage",
+                "battery_level",
             ]
             .map(String::from),
             "auto",
             2.0,
+            Some(false),
             "",
             None,
         );
@@ -210,24 +265,93 @@ mod tests {
         assert_eq!(samples[1].value, 32.5);
         assert_eq!(samples[2].value, -1.5);
         assert_eq!(samples[3].value, 4.0);
+        assert_eq!(samples[4].value, 64.0);
         assert!(samples[0].detail.contains("raw current=1500000 µA"));
         assert!(
             samples[0]
                 .detail
                 .contains("raw voltage=4000000 µV, multiplier=2, power=-12 W")
         );
+        let load = ["battery_current", "battery_power"].map(String::from);
+        fs::write(dir.join("current_now"), "-498").unwrap();
+        fs::write(dir.join("voltage_now"), "3883000").unwrap();
+        let micro = c.sample(&load, "auto", 1.0, Some(false), "", None);
+        let milli = c.sample(&load, "auto", 1.0, Some(true), "", None);
+        assert!((milli[0].value - -0.498).abs() < 1e-10);
+        assert!((milli[1].value - -1.933734).abs() < 1e-10);
+        assert!((micro[1].value * 1_000.0 - milli[1].value).abs() < 1e-10);
+        fs::write(dir.join("status"), "Charging").unwrap();
+        let charging = c.sample(&load, "auto", 1.0, Some(true), "", None);
+        assert_eq!(charging[0].value, -milli[0].value);
+        assert_eq!(charging[1].value, -milli[1].value);
         fs::write(dir.join("current_now"), "0").unwrap();
+        let zero = c.sample(&load, "auto", 1.0, Some(true), "", None);
+        assert!(
+            zero.iter()
+                .all(|sample| sample.quality == Quality::Valid as i32 && sample.value == 0.0)
+        );
         assert_eq!(
-            c.sample(&["battery_current".into()], "auto", 1.0, "", None)[0].quality,
+            c.sample(
+                &["battery_current".into()],
+                "auto",
+                1.0,
+                Some(false),
+                "",
+                None
+            )[0]
+            .quality,
             Quality::Valid as i32
         );
         fs::remove_file(dir.join("current_now")).unwrap();
         assert_eq!(
-            c.sample(&["battery_current".into()], "auto", 1.0, "", None)[0].quality,
+            c.sample(
+                &["battery_current".into()],
+                "auto",
+                1.0,
+                Some(false),
+                "",
+                None
+            )[0]
+            .quality,
             Quality::Unavailable as i32
         );
-        let s = c.sample(&["fps".into()], "auto", 1.0, "", None);
+        let s = c.sample(&["fps".into()], "auto", 1.0, Some(false), "", None);
         assert_eq!(s[0].quality, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_current_uses_node_evidence_and_retains_units_during_idle() {
+        let root = std::env::temp_dir().join(format!("stari-auto-current-{}", std::process::id()));
+        let dir = root.join("sys/class/power_supply/battery");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("status"), "Discharging").unwrap();
+        fs::write(dir.join("voltage_now"), "4000000").unwrap();
+        let load = ["battery_current", "battery_power"].map(String::from);
+        let mut c = Collector::at(root.clone());
+        for (raw, mode, expected_current) in [
+            ("0", None, 0.0),
+            ("1750", None, -1.75),
+            ("5", None, -0.005),
+            ("15000", None, -0.015),
+            ("1750000", None, -1.75),
+            ("1750", None, -0.00175),
+            ("1750", Some(true), -1.75),
+            ("0", None, 0.0),
+            ("1750", None, -0.00175),
+        ] {
+            fs::write(dir.join("current_now"), raw).unwrap();
+            let samples = c.sample(&load, "auto", 1.0, mode, "", None);
+            assert_eq!(
+                samples[0].value, expected_current,
+                "raw={raw}, mode={mode:?}"
+            );
+            assert_eq!(samples[1].value, expected_current * 4.0);
+            assert_eq!(
+                samples[0].detail.contains("unit selection=auto"),
+                mode.is_none()
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -266,7 +390,7 @@ mod tests {
                 fs::write(dir.join(key), value).unwrap();
             }
         }
-        let collector = Collector::at(root.clone());
+        let mut collector = Collector::at(root.clone());
         let batch = BatteryReadings::default();
         assert_eq!(
             collector

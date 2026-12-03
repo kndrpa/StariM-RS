@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "stari-core"
-version = "2.0.0-rc.1"
+version = "2.0.1"
 dependencies = [
  "libc",
  "serde",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "stari-daemon"
-version = "2.0.0-rc.1"
+version = "2.0.1"
 dependencies = [
  "libc",
  "prost",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "stari-protocol"
-version = "2.0.0-rc.1"
+version = "2.0.1"
 dependencies = [
  "prost",
  "prost-build",

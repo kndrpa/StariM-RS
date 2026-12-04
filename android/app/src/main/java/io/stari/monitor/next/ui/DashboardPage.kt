@@ -55,19 +55,19 @@ import io.stari.monitor.next.data.ConnectionStatus
 import io.stari.monitor.next.data.MonitorState
 import io.stari.monitor.next.diagnostics.HostStatus
 import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
-import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.protocol.Monitor
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Card as MiuixCard
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 @Composable
 internal fun Dashboard(
     config: Monitor.Configuration, state: State<MonitorState>, connection: ConnectionStatus,
     visible: Boolean, simulated: State<Map<String, Monitor.Sample>>?,
-    module: SystemUiModuleStatus, reloadNeedsRecovery: Boolean, reloading: Boolean, restarting: Boolean,
-    onReload: () -> Unit, onRestartSystemUi: () -> Unit,
+    module: SystemUiModuleStatus, reloadNeedsRecovery: Boolean, backendReady: Boolean, reloading: Boolean, restarting: Boolean,
+    onOpenSystemUiAction: () -> Unit,
     previewShowing: Boolean? = null,
     dark: Boolean = isSystemInDarkTheme(), layout: HomeLayout = HomeLayout(),
     onOpenPermissions: () -> Unit,
@@ -119,9 +119,6 @@ internal fun Dashboard(
     }
     val hostStatus = HostStatus.resolve(host, connection.connected, now)
     val hostCurrent = !hostExpired && hostStatus.current
-    val backendReady by remember(state) {
-        derivedStateOf { state.value.snapshot?.isReloadBackendReady() == true }
-    }
     val status = when {
         !simulating && reloading -> DashboardStatus.RELOADING
         !simulating && restarting -> DashboardStatus.RESTARTING
@@ -167,9 +164,7 @@ internal fun Dashboard(
                     actionLabel = actionLabel,
                     actionEnabled = connection.connected && (status == DashboardStatus.RESTART_REQUIRED ||
                         (status == DashboardStatus.RELOAD_REQUIRED && backendReady)),
-                    onAction = if (status == DashboardStatus.RELOAD_REQUIRED || status == DashboardStatus.RELOADING) {
-                        onReload
-                    } else onRestartSystemUi,
+                    onOpenAction = onOpenSystemUiAction,
                     modifier = Modifier.weight(2f).height(statusHeight),
                 )
                 Column(Modifier.weight(1f).height(statusHeight).clickable(onClickLabel = "权限与设备", onClick = onOpenPermissions),
@@ -251,9 +246,11 @@ private fun DashboardStatusCard(
     compact: Boolean,
     actionLabel: String?,
     actionEnabled: Boolean,
-    onAction: () -> Unit,
+    onOpenAction: () -> Unit,
     modifier: Modifier,
 ) {
+    val playClick = LocalClickSound.current
+    val openAction = { playClick(); onOpenAction() }
     val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
     val colors = MiuixTheme.colorScheme
     val materialColors = MaterialTheme.colorScheme
@@ -308,7 +305,7 @@ private fun DashboardStatusCard(
                 }
                 Spacer(Modifier.weight(1f))
                 if (actionLabel != null) {
-                    TextButton(actionLabel, onAction, enabled = actionEnabled)
+                    TextButton(actionLabel, onOpenAction, enabled = actionEnabled)
                 } else {
                     Text("版本 v${BuildConfig.VERSION_NAME}", fontSize = 12.sp, lineHeight = 16.sp,
                         fontWeight = FontWeight.Medium, color = foreground.copy(alpha = .75f),
@@ -318,11 +315,20 @@ private fun DashboardStatusCard(
         }
     }
     if (material) {
-        Surface(modifier, shape = MaterialTheme.shapes.large, color = background, content = content)
+        Surface(
+            onClick = openAction,
+            modifier = modifier,
+            shape = MaterialTheme.shapes.large,
+            color = background,
+            content = content,
+        )
     } else {
         MiuixCard(
             modifier = modifier,
             colors = CardDefaults.defaultColors(color = background),
+            onClick = openAction,
+            showIndication = true,
+            pressFeedbackType = PressFeedbackType.Tilt,
         ) { content() }
     }
 }

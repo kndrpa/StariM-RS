@@ -49,6 +49,7 @@ internal fun AboutPage(model: MonitorViewModel, onOpenFeedback: () -> Unit, onOp
     val uriHandler = LocalUriHandler.current
     val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
     val checkingUpdate by model.checkingUpdate.collectAsStateWithLifecycle()
+    val showReleasePageFallback by model.showReleasePageFallback.collectAsStateWithLifecycle()
     LazyColumn(
         modifier = Modifier.appPageScroll(),
         contentPadding = preferenceListPadding(),
@@ -78,6 +79,15 @@ internal fun AboutPage(model: MonitorViewModel, onOpenFeedback: () -> Unit, onOp
             PreferenceGroup {
                 arrow("检查更新", summary = if (checkingUpdate) "正在检查…" else "查看 GitHub 上的新版本",
                     icon = Icons.Rounded.Update, enabled = !checkingUpdate) { model.checkForUpdate(manual = true) }
+                if (showReleasePageFallback) {
+                    arrow("打开发布页", icon = Icons.Rounded.Update) {
+                        try {
+                            uriHandler.openUri(GITHUB_RELEASES_URL)
+                        } catch (_: IllegalArgumentException) {
+                            model.showError("无法打开 GitHub 发布页")
+                        }
+                    }
+                }
                 arrow("GitHub 仓库", summary = "kndrpa/StariM-RS", icon = Icons.Rounded.Code) {
                     try {
                         uriHandler.openUri(GITHUB_REPOSITORY_URL)

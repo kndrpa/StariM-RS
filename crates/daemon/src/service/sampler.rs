@@ -492,7 +492,7 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
         .filter(|p| p.user == result.user && p.lease > now)
     {
         // The watch channel can replace an unread frame. Keep the latest readings in each frame.
-        let samples = if peer.observe_samples {
+        let mut samples: Vec<_> = if peer.observe_samples {
             if result.samples.is_empty() {
                 continue;
             }
@@ -510,6 +510,10 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
                 .filter_map(|d| current.samples.get(&d.metric_id).cloned())
                 .collect()
         };
+        for sample in &mut samples {
+            let interval = peer.sample_period(current, &sample.metric_id, now);
+            sample.valid_through_boottime_ms = Some(valid_through(sample, interval));
+        }
         peer.telemetry.send_replace(Some(w::Telemetry {
             session_id: service.session.clone(),
             sequence: service.sequence,

@@ -10,7 +10,8 @@ message Request {
   // Required for reset/import. Presence distinguishes revision 0 from an omitted revision.
   optional uint64 expected_revision = 2;
   CaptureOptions capture_options = 3; // Required for capture start actions.
-  CaptureCursor capture_cursor = 4; // Follow-up page for FPS_CAPTURE_GET.
+  CaptureCursor capture_cursor = 4; // Follow-up page for fps_summary.
+  reserved 5;
   oneof body {
     Hello hello = 10;
     Subscription subscribe = 11;
@@ -23,6 +24,7 @@ message Request {
     LayoutPreview layout_preview = 18;
     FpsCaptureAction fps_capture = 19;
     bool restore_config = 20; // Uses expected_revision, like reset and import.
+    bool fps_summary = 21;
   }
 }
 message Hello {
@@ -50,6 +52,7 @@ message Response {
     HostReport host_report = 14;
     LayoutPreview layout_preview = 15;
     FpsCapture fps_capture = 16;
+    FpsSummaryPage fps_summary = 17;
   }
 }
 message State {
@@ -88,6 +91,7 @@ message Sample {
   bool has_usage = 12; // CPU/GPU: valid usage value, including zero
   bool has_frequency = 13; // CPU/GPU: valid min/max MHz
   FpsEvidence fps_evidence = 14;
+  optional uint64 valid_through_boottime_ms = 15; // Backend expiry for the receiving subscription.
 }
 message Capability { string metric_id = 1; bool available = 2; string source = 3; string detail = 4; }
 message Failure { string code = 1; string message = 2; uint64 current_revision = 3; }
@@ -250,11 +254,36 @@ message FpsCapture {
   uint64 deadline_boottime_ms = 2;
   uint64 stopped_boottime_ms = 3;
   bool active = 4;
-  repeated FpsCapturePoint points = 5;
-  uint32 skipped_points = 6; // Individual records too large for one IPC frame.
+  reserved 5, 9;
+  uint32 skipped_points = 6; // Individual records too large for diagnostic export.
   bool detailed = 7;
   CaptureContent content = 8;
-  uint32 next_offset = 9; // Zero when this is the final page.
+}
+
+message FpsSummaryPage {
+  uint64 started_boottime_ms = 1;
+  repeated FpsSummaryRow rows = 2;
+  uint32 next_offset = 3;
+}
+
+message FpsSummaryRow {
+  string app = 1; // Empty for a panel reading without a foreground app.
+  FpsSummarySource category = 2;
+  string raw_source = 3; // Used when category is FPS_SUMMARY_UNKNOWN.
+  double average = 4;
+  double peak = 5;
+}
+
+enum FpsSummarySource {
+  FPS_SUMMARY_UNKNOWN = 0;
+  FPS_SUMMARY_TASK = 1;
+  FPS_SUMMARY_LAYER = 2;
+  FPS_SUMMARY_FPSGO = 3;
+  FPS_SUMMARY_PANEL_ROOT = 4;
+  FPS_SUMMARY_PANEL_SYSTEMUI = 5;
+  FPS_SUMMARY_DISPLAY_MODE = 6;
+  FPS_SUMMARY_LAYER_LATENCY = 7;
+  FPS_SUMMARY_LAYER_TIMESTATS = 8;
 }
 
 message FpsCapturePoint {

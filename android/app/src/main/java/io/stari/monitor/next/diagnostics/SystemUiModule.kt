@@ -27,6 +27,7 @@ internal data class SystemUiModuleStatus(
     val label: String = "等待框架状态",
     val canReload: Boolean = false,
     val restartSuggested: Boolean = false,
+    val reloading: Boolean = false,
     val pid: Int? = null,
 )
 
@@ -103,7 +104,7 @@ internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
         val loaded = target.loadedVersionCode
         val status = when (target.state) {
             HookedTarget.State.UP_TO_DATE -> SystemUiModuleStatus("已加载当前版本 · $loaded")
-            HookedTarget.State.RELOADING -> SystemUiModuleStatus("框架正在重新加载 · $loaded")
+            HookedTarget.State.RELOADING -> SystemUiModuleStatus("框架正在重新加载 · $loaded", reloading = true)
             HookedTarget.State.FAILED -> SystemUiModuleStatus("上次重新加载失败 · $loaded", restartSuggested = true)
             HookedTarget.State.STALE -> when {
                 loaded < ReloadContract.FIRST_RELOADABLE_BUILD ->

@@ -10,7 +10,7 @@
 
 构建目录也保存 `manifest.json`、图标和模拟器工具，供本地核对和测试。
 
-StariM RS 2.0 正式版的发行版本为 **2.0.1**，对应标签 `v2.0.1`。
+当前发行版本为 **2.0.2**，对应标签 `v2.0.2`。
 
 ## 构建发行文件
 
@@ -27,11 +27,11 @@ git tag -a $releaseTag -m "StariM RS $($releaseInfo.versionName)"
 
 ## 准备附件与发布
 
-构建脚本会为安装包和源码包生成 `SHA256SUMS.txt`。发布前核对标签、Git 提交、APK 版本以及附件校验值。2.0 正式版的发布说明正文包含升级方式、相对 RC1 的变化和完整的 2.0 更新内容。[2.0 更新日志](../docs/CHANGELOG.md)
+构建脚本会为安装包和源码包生成 `SHA256SUMS.txt`。发布前核对标签、Git 提交、APK 版本以及附件校验值。发布说明包含升级方式和当前版本的改动。[更新日志](../docs/CHANGELOG.md)
 
 1. 推送发行提交和对应 Git 标签。标签须指向与源码 ZIP 一致的提交。
 2. 进入仓库的 **Releases**，点击 **Draft a new release**，选择该版本的标签。
-3. 上传表中列出的三个附件。RC、预览或公测选 **Set as a pre-release**。2.0 正式版使用标题「StariM RS 2.0 正式版」，发布时设为 **Latest**。
+3. 上传表中列出的三个附件。RC、预览或公测选 **Set as a pre-release**。2.0.2 正式版使用标题「StariM RS 2.0.2」，发布时设为 **Latest**。
 
 ## 签名与校验
 

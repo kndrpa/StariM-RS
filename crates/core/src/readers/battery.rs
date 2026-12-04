@@ -1,6 +1,6 @@
-use super::{Collector, base, missing};
+use super::{Collector, base, entries_at, missing, read_at};
 use stari_protocol::wire::Sample;
-use std::{cell::OnceCell, ops::RangeInclusive};
+use std::{cell::OnceCell, ops::RangeInclusive, path::Path};
 
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
 const BATTERY: &str = "/sys/class/power_supply/battery";
@@ -31,34 +31,36 @@ struct CurrentReading {
     status: Option<(String, String)>,
 }
 
+/// Internal battery directories in the order used by the sampler.
+pub fn battery_supplies(root: &Path) -> Vec<String> {
+    let device_scoped =
+        |base: &str| read_at(root, &format!("{base}/scope")).is_ok_and(|v| v.trim() == "Device");
+    let mut internal: Vec<_> = entries_at(root, POWER_SUPPLY)
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if matches!(name, "battery" | "bms") {
+                return None;
+            }
+            let base = format!("{POWER_SUPPLY}/{name}");
+            (read_at(root, &format!("{base}/type")).is_ok_and(|v| v.trim() == "Battery")
+                && !device_scoped(&base))
+            .then_some(base)
+        })
+        .collect();
+    internal.sort_unstable();
+    [BATTERY, BMS]
+        .into_iter()
+        .filter(|base| !device_scoped(base))
+        .map(String::from)
+        .chain(internal)
+        .collect()
+}
+
 impl Collector {
     pub(super) fn discover_batteries(&mut self) {
-        let device_scoped = |base: &str| {
-            self.read(&format!("{base}/scope"))
-                .is_ok_and(|v| v.trim() == "Device")
-        };
-        let mut internal: Vec<_> = self
-            .entries(POWER_SUPPLY)
-            .into_iter()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                if matches!(name, "battery" | "bms") {
-                    return None;
-                }
-                let base = format!("{POWER_SUPPLY}/{name}");
-                (self
-                    .read(&format!("{base}/type"))
-                    .is_ok_and(|v| v.trim() == "Battery")
-                    && !device_scoped(&base))
-                .then_some(base)
-            })
-            .collect();
-        internal.sort_unstable();
-        let canonical = [BATTERY, BMS].map(|base| (!device_scoped(base)).then_some(base));
-        self.battery_supplies
-            .extend(canonical.into_iter().flatten().map(String::from));
-        self.battery_supplies.extend(internal);
+        self.battery_supplies = battery_supplies(&self.root);
     }
 
     fn battery_value(
@@ -189,11 +191,13 @@ impl Collector {
                 s.value
             )
         } else {
-            "Current is zero, battery direction unavailable".into()
+            format!("raw current={raw} {unit}, battery direction unavailable")
         };
-        if readings.current_milliamps.is_none() && status.is_some() {
-            s.detail.push_str(", unit selection=auto");
-        }
+        s.detail.push_str(if readings.current_milliamps.is_none() {
+            ", unit selection=auto"
+        } else {
+            ", unit selection=manual"
+        });
         if id == "battery_power" {
             let current_supply = supply_path(path);
             let paired_voltage = readings
@@ -208,7 +212,12 @@ impl Collector {
                     }
                 });
             let Some((voltage, voltage_path)) = paired_voltage else {
-                return missing(id, "No usable voltage for the battery reporting current");
+                let mut unavailable = missing(id, "缺少与电流节点配套的可用电压");
+                unavailable.source = s.source;
+                unavailable.unit = "W".into();
+                unavailable.detail.push_str(". ");
+                unavailable.detail.push_str(&s.detail);
+                return unavailable;
             };
             s.value *= voltage / 1_000_000.0 * multiplier;
             s.unit = "W".into();
@@ -290,6 +299,17 @@ mod tests {
             zero.iter()
                 .all(|sample| sample.quality == Quality::Valid as i32 && sample.value == 0.0)
         );
+        fs::write(dir.join("current_now"), "498").unwrap();
+        fs::remove_file(dir.join("voltage_now")).unwrap();
+        let missing_voltage = c.sample(&load, "auto", 1.0, None, "", None);
+        let power = &missing_voltage[1];
+        assert_eq!(power.quality(), Quality::Unavailable);
+        assert_eq!(power.source, missing_voltage[0].source);
+        assert_eq!(power.unit, "W");
+        assert!(power.detail.contains("电压"));
+        assert!(power.detail.contains("raw current=498 mA"));
+        assert!(power.detail.contains("unit selection=auto"));
+        fs::write(dir.join("current_now"), "0").unwrap();
         assert_eq!(
             c.sample(
                 &["battery_current".into()],

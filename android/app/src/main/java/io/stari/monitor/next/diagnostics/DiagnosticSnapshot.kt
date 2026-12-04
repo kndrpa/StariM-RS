@@ -56,11 +56,11 @@ internal class DiagnosticSnapshot(
                 "fpsgo" -> "mtk.fpsgo"
                 else -> return false
             }
-            val stamp = fps.sample?.boottimeMs ?: return false
-            if (stamp !in 1..now || now - stamp > maxOf(3_000L, (items["fps"]?.intervalMs ?: 1_000) + 2_000L)) return false
+            val sample = fps.sample ?: return false
+            if (!MetricFormat.isCurrent(sample, items["fps"]?.intervalMs ?: 1_000, now)) return false
             val source = fps.source?.substringBefore(':')
             return source == selectedSource || (source == null && mode == "fpsgo" &&
-                fps.sample.detail == "No readable FPSGO source")
+                sample.detail == "No readable FPSGO source")
         }
 
     fun age(boottimeMs: Long): Long? = (now - boottimeMs).takeIf { boottimeMs in 1..now }
@@ -113,7 +113,9 @@ internal class DiagnosticSnapshot(
             appendLine("帧率读数：${fps.description}${fps.source?.let { " · $it" }.orEmpty()}")
             if (fps.quality != Monitor.Quality.VALID) fps.detail?.let(::appendLine)
             if (displayedFps.sample != null) appendLine("监视条帧率：${displayedFps.description}")
-            if (host?.hasFps() == true && systemUiFps.sample != fps.sample) {
+            if (host?.hasFps() == true && systemUiFps.sample != fps.sample?.let {
+                    if (it.hasValidThroughBoottimeMs()) it.toBuilder().clearValidThroughBoottimeMs().build() else it
+                }) {
                 appendLine("$systemUiFpsLabel：${systemUiFps.description}")
                 if (systemUiFps.quality != Monitor.Quality.VALID) systemUiFps.detail?.let(::appendLine)
             }

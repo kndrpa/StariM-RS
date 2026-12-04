@@ -28,13 +28,7 @@ impl Lock {
             .write(true)
             .open(path)?;
         #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: fd remains owned by Lock; flock does not take ownership.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        file.try_lock().map_err(io::Error::from)?;
         Ok(Self { _file: file })
     }
 }

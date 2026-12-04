@@ -1,12 +1,14 @@
 //! JNI is only loaded inside libsu's independent root process. Binder supplies
 //! both the authenticated UID and an anonymous socket FD; no named root socket
 //! or SELinux policy injection is needed by the APK clients.
-use crate::{platform, service, storage::Store};
+use crate::{fps_export, platform, service, storage::Store, timeline};
 use std::{
     ffi::{CString, c_char, c_int, c_void},
+    fs::File,
     io::{self, Write},
-    os::fd::FromRawFd,
+    os::fd::{BorrowedFd, FromRawFd, OwnedFd},
     os::unix::net::UnixStream,
+    path::Path,
     sync::{Arc, OnceLock, mpsc as blocking},
 };
 use tokio::sync::{Mutex, mpsc};
@@ -16,7 +18,12 @@ struct Session {
     uid: u32,
     system_ui: bool,
 }
-static BACKEND: OnceLock<Result<mpsc::Sender<Session>, i32>> = OnceLock::new();
+struct Backend {
+    sessions: mpsc::Sender<Session>,
+    service: Arc<Mutex<service::Service>>,
+}
+static BACKEND: OnceLock<Result<Backend, i32>> = OnceLock::new();
+const ROOT_DIRECTORY: &str = "/data/adb/com.stari.monitor.rs";
 
 #[link(name = "log")]
 unsafe extern "C" {
@@ -40,7 +47,7 @@ impl Write for AndroidLog {
     }
 }
 
-fn initialize() -> Result<mpsc::Sender<Session>, i32> {
+fn initialize() -> Result<Backend, i32> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Err(1);
@@ -66,7 +73,7 @@ fn initialize() -> Result<mpsc::Sender<Session>, i32> {
                 }
             };
             runtime.block_on(async move {
-                let store = match Store::initialize("/data/adb/com.stari.monitor.rs".into()) {
+                let store = match Store::initialize(ROOT_DIRECTORY.into()) {
                     Ok(store) => store,
                     Err(_) => {
                         let _ = ready.send(Err(3));
@@ -83,7 +90,11 @@ fn initialize() -> Result<mpsc::Sender<Session>, i32> {
                 let shared = Arc::new(Mutex::new(service::Service::new(store, vec![])));
                 tokio::spawn(service::start_sampler(shared.clone()));
                 let (sender, mut incoming) = mpsc::channel::<Session>(16);
-                if ready.send(Ok(sender)).is_err() {
+                let backend = Backend {
+                    sessions: sender,
+                    service: shared.clone(),
+                };
+                if ready.send(Ok(backend)).is_err() {
                     return;
                 }
                 let slots = Arc::new(tokio::sync::Semaphore::new(16));
@@ -111,7 +122,7 @@ fn initialize() -> Result<mpsc::Sender<Session>, i32> {
     result.recv().map_err(|_| 2)?
 }
 
-// JNI primitive-only signatures. JNIEnv and jclass are opaque and never dereferenced.
+// The session methods only use primitive arguments.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeInitialize(
     _env: *mut c_void,
@@ -144,8 +155,9 @@ pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeOpen(
         BACKEND
             .get()
             .and_then(|value| value.as_ref().ok())
-            .is_some_and(|sender| {
-                sender
+            .is_some_and(|backend| {
+                backend
+                    .sessions
                     .try_send(Session {
                         stream,
                         uid: uid as u32,
@@ -155,5 +167,82 @@ pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeOpen(
             })
     })
     .unwrap_or(false)
+    .into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeExportFpsCapture(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    fd: i32,
+    user: i32,
+    started: i64,
+) -> u8 {
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: Java detachFd transfers exclusive ownership to this call.
+    let output = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    std::panic::catch_unwind(|| {
+        let backend = BACKEND.get().and_then(|value| value.as_ref().ok());
+        let Some((capture, points)) = backend.and_then(|backend| {
+            backend
+                .service
+                .blocking_lock()
+                .capture_for_export(u32::try_from(user).ok()?, u64::try_from(started).ok()?)
+        }) else {
+            return false;
+        };
+        fps_export::write(&capture, &points, io::BufWriter::new(output)).is_ok()
+    })
+    .unwrap_or(false)
+    .into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeExportTimeline(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    fd: i32,
+    user: i32,
+    detailed: u8,
+    incident_at: i64,
+) -> u8 {
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: Java detachFd transfers exclusive ownership to this call.
+    let output = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    std::panic::catch_unwind(|| {
+        let user = u32::try_from(user).map_err(io::Error::other)?;
+        timeline::export(
+            Path::new(ROOT_DIRECTORY),
+            user,
+            detailed != 0,
+            u64::try_from(incident_at).unwrap_or_default(),
+            io::BufWriter::new(output),
+        )
+    })
+    .is_ok_and(|result| result.is_ok())
+    .into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_stari_monitor_next_root_RustBackend_nativeDiagnosticNodes(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    fd: i32,
+    deadline_ms: i64,
+) -> u8 {
+    if fd < 0 || deadline_ms <= 0 {
+        return 0;
+    }
+    // SAFETY: The Root service retains the open descriptor for this synchronous call.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    std::panic::catch_unwind(|| {
+        let output = File::from(borrowed.try_clone_to_owned()?);
+        stari_core::write_diagnostic_nodes(io::BufWriter::new(output), deadline_ms as u64)
+    })
+    .is_ok_and(|result| result.is_ok())
     .into()
 }

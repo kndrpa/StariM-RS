@@ -34,6 +34,15 @@ struct User {
     capture_layer_fps: Option<(u64, Foreground, w::Sample)>,
     timeline: TimelineState,
 }
+impl User {
+    fn configured_period(&self, metric: &str) -> u32 {
+        self.config
+            .items
+            .iter()
+            .find(|item| item.id == metric)
+            .map_or(stari_core::DEFAULT_INTERVAL_MS, |item| item.interval_ms)
+    }
+}
 #[derive(Default)]
 struct TimelineState {
     next_summary: u64,
@@ -52,6 +61,19 @@ struct Peer {
     telemetry: watch::Sender<Option<w::Telemetry>>,
     layout: watch::Sender<Option<w::LayoutPreview>>,
 }
+impl Peer {
+    fn sample_period(&self, user: &User, metric: &str, now: Instant) -> u32 {
+        if self.lease > now
+            && let Some(demand) = self
+                .demands
+                .iter()
+                .find(|demand| demand.metric_id == metric)
+        {
+            return demand.interval_ms;
+        }
+        user.configured_period(metric)
+    }
+}
 pub struct Service {
     store: Store,
     users: HashMap<u32, User>,
@@ -66,6 +88,16 @@ pub struct Service {
     timeline: Timeline,
 }
 impl Service {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn capture_for_export(
+        &self,
+        user: u32,
+        started: u64,
+    ) -> Option<(w::FpsCapture, Vec<Arc<w::FpsCapturePoint>>)> {
+        let capture = &self.users.get(&user)?.capture;
+        (capture.started() == started && !capture.is_detailed()).then(|| capture.export_snapshot())
+    }
+
     pub fn new(store: Store, capabilities: Vec<w::Capability>) -> Self {
         let timeline = Timeline::new(store.0.clone());
         Self {
@@ -81,21 +113,22 @@ impl Service {
             timeline,
         }
     }
-    fn state(&self, user: u32, id: u64) -> w::Response {
+    fn state(&self, user: u32, key: u64, id: u64) -> w::Response {
+        let peer = self.peers.get(&key);
         let u = &self.users[&user];
         let now = platform::boottime_ms();
+        let now_instant = Instant::now();
         let fps_capture_active = u.capture.active(now);
         let samples = u
             .samples
             .values()
             .cloned()
             .map(|mut s| {
-                let period = u
-                    .config
-                    .items
-                    .iter()
-                    .find(|i| i.id == s.metric_id)
-                    .map_or(stari_core::DEFAULT_INTERVAL_MS, |i| i.interval_ms);
+                let period = peer.map_or_else(
+                    || u.configured_period(&s.metric_id),
+                    |peer| peer.sample_period(u, &s.metric_id, now_instant),
+                );
+                s.valid_through_boottime_ms = Some(fps::valid_through(&s, period));
                 if s.quality == w::Quality::Valid as i32 && sample_expired(&s, period, now) {
                     s.quality = w::Quality::Stale as i32;
                 }
@@ -157,10 +190,21 @@ impl Service {
         )
     }
     fn broadcast_state(&mut self, user: u32) {
-        let message = self.state(user, 0);
         // A peer that cannot drain control messages is disconnected; telemetry is latest-only.
-        self.peers
-            .retain(|_, p| p.user != user || p.out.try_send(message.clone()).is_ok());
+        let closed: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.user == user)
+            .filter_map(|(&key, peer)| {
+                peer.out
+                    .try_send(self.state(user, key, 0))
+                    .is_err()
+                    .then_some(key)
+            })
+            .collect();
+        for key in closed {
+            self.peers.remove(&key);
+        }
     }
     fn publish_layout(&self, user: u32, preview: w::LayoutPreview) {
         for peer in self
@@ -326,7 +370,7 @@ where
                 layout,
             },
         );
-        let _ = out.try_send(service.state(user, hello.id));
+        let _ = out.try_send(service.state(user, key, hello.id));
         service.timeline.record(
             user,
             "peer_connected",
@@ -452,9 +496,18 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                     revision,
                 );
             }
-            settings::handle(shared, user, id, revision, request.expected_revision, body).await
+            settings::handle(
+                shared,
+                key,
+                user,
+                id,
+                revision,
+                request.expected_revision,
+                body,
+            )
+            .await
         }
-        Some(request::Body::GetState(_)) => shared.lock().await.state(user, id),
+        Some(request::Body::GetState(_)) => shared.lock().await.state(user, key, id),
         Some(request::Body::Subscribe(subscription)) => {
             if subscription.demands.len() > stari_core::metric_ids().len()
                 || subscription.demands.iter().any(|d| {
@@ -466,19 +519,23 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             }
             let mut service = shared.lock().await;
             if let Some(peer) = service.peers.get_mut(&key) {
-                peer.observe_samples =
-                    !system_ui && subscription.active && subscription.observe_samples;
-                peer.demands = if subscription.active {
+                let observe = !system_ui && subscription.active && subscription.observe_samples;
+                let demands = if subscription.active {
                     subscription.demands
                 } else {
                     Vec::new()
                 };
+                if peer.demands != demands || peer.observe_samples != observe {
+                    peer.telemetry.send_replace(None);
+                    peer.demands = demands;
+                    peer.observe_samples = observe;
+                }
                 peer.lease = Instant::now()
                     + Duration::from_millis(u64::from(subscription.lease_ms.clamp(1000, 30_000)));
                 service.sampler_wakeup.send_replace(());
             }
             service.notify_fps_demand();
-            service.state(user, id)
+            service.state(user, key, id)
         }
         Some(request::Body::LayoutPreview(preview)) => {
             if system_ui {
@@ -509,6 +566,27 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             }
             reply(id, response::Body::LayoutPreview(preview))
         }
+        Some(request::Body::FpsSummary(_)) => {
+            if system_ui {
+                return failure(
+                    id,
+                    "FORBIDDEN",
+                    "Only the app can access FPS captures",
+                    revision,
+                );
+            }
+            let mut service = shared.lock().await;
+            service.expire_captures(platform::boottime_ms());
+            let capture = &service.users[&user].capture;
+            let offset = match request.capture_cursor {
+                None => 0,
+                Some(cursor) if cursor.started_boottime_ms == capture.started() => {
+                    cursor.offset as usize
+                }
+                Some(_) => return failure(id, "CAPTURE_CHANGED", "帧率记录已切换", revision),
+            };
+            reply(id, response::Body::FpsSummary(capture.summary_page(offset)))
+        }
         Some(request::Body::FpsCapture(action)) => {
             if system_ui {
                 return failure(
@@ -530,16 +608,6 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             service.expire_captures(now);
             let current = service.users.get_mut(&user).unwrap();
             let capture = &mut current.capture;
-            let offset = match request.capture_cursor {
-                None => 0,
-                Some(cursor)
-                    if action == w::FpsCaptureAction::FpsCaptureGet as i32
-                        && cursor.started_boottime_ms == capture.started() =>
-                {
-                    cursor.offset as usize
-                }
-                Some(_) => return failure(id, "CAPTURE_CHANGED", "帧率记录已切换", revision),
-            };
             let changed = match w::FpsCaptureAction::try_from(action) {
                 Ok(
                     start @ (w::FpsCaptureAction::FpsCaptureStart
@@ -561,7 +629,7 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                         start == w::FpsCaptureAction::FpsCaptureStartDetailed,
                         options,
                     ) else {
-                        return reply(id, response::Body::FpsCapture(capture.page(offset)));
+                        return reply(id, response::Body::FpsCapture(capture.snapshot()));
                     };
                     if next.is_detailed() {
                         let ready = service.timeline.start(
@@ -593,7 +661,7 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
                 _ => return failure(id, "VALIDATION", "Unknown FPS capture action", revision),
             };
             let current = service.users.get_mut(&user).unwrap();
-            let snapshot = current.capture.page(offset);
+            let snapshot = current.capture.snapshot();
             if changed {
                 current.capture_layer_fps = None;
                 if snapshot.detailed {
@@ -945,8 +1013,10 @@ mod tests {
         assert!(!dispatch(&mut service, &worker, &mut pending));
         assert!(receiver.try_recv().is_err());
 
+        let stamp = platform::boottime_ms();
         let sample = |metric_id: &str| w::Sample {
             metric_id: metric_id.into(),
+            boottime_ms: stamp,
             quality: w::Quality::Valid as i32,
             ..Default::default()
         };
@@ -985,6 +1055,23 @@ mod tests {
                 .map(|s| s.metric_id.as_str())
                 .eq(["cpu", "gpu"])
         );
+        for (key, push) in [(1, &*latest), (2, &*observed)] {
+            let response::Body::State(snapshot) = service.state(0, key, 1).body.unwrap() else {
+                unreachable!();
+            };
+            let expected = if key == 1 {
+                stamp + 180_000
+            } else {
+                stamp + (u64::from(service.users[&0].configured_period("cpu")) * 3).max(5_000)
+            };
+            for samples in [&snapshot.samples, &push.as_ref().unwrap().samples] {
+                let cpu = samples
+                    .iter()
+                    .find(|sample| sample.metric_id == "cpu")
+                    .unwrap();
+                assert_eq!(cpu.valid_through_boottime_ms, Some(expected));
+            }
+        }
         service.peers.remove(&1);
         assert!(due_jobs(&service, later).is_empty());
     }
@@ -1030,6 +1117,7 @@ mod tests {
         };
         let saved = settings::handle(
             &shared,
+            1,
             0,
             1,
             0,
@@ -1484,7 +1572,7 @@ mod tests {
         );
         assert!(matches!(
             exchange(&mut clients[0], 10, start).await.body,
-            Some(response::Body::FpsCapture(snapshot)) if snapshot.active && snapshot.points.is_empty()
+            Some(response::Body::FpsCapture(snapshot)) if snapshot.active
         ));
         let get = capture_action(w::FpsCaptureAction::FpsCaptureGet);
         assert!(matches!(
@@ -1533,12 +1621,11 @@ mod tests {
         let stop = capture_action(w::FpsCaptureAction::FpsCaptureStop);
         assert!(matches!(
             exchange(&mut clients[0], 11, stop).await.body,
-            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.points.len() == 1
-                && snapshot.points[0].candidates.len() == 5 && snapshot.points[0].selected.is_none()
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active
         ));
         assert!(matches!(
             exchange(&mut clients[0], 12, get).await.body,
-            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active && snapshot.points.len() == 1
+            Some(response::Body::FpsCapture(snapshot)) if !snapshot.active
         ));
         let app_key = {
             let service = shared.lock().await;
@@ -1563,8 +1650,15 @@ mod tests {
         assert!(
             matches!(failed.body, Some(response::Body::Error(w::Failure { code, .. })) if code == "STORAGE")
         );
-        let previous = shared.lock().await.users[&0].capture.page(0);
-        assert!(!previous.active && !previous.detailed && previous.points.len() == 1);
+        let (previous, points) = {
+            let service = shared.lock().await;
+            let started = service.users[&0].capture.started();
+            assert!(service.capture_for_export(1, started).is_none());
+            service.capture_for_export(0, started).unwrap()
+        };
+        assert!(!previous.active && !previous.detailed && points.len() == 1);
+        assert_eq!(points[0].candidates.len(), 5);
+        assert!(points[0].selected.is_none());
         std::fs::remove_dir(blocked).unwrap();
         let configured = handle(app_key, detailed, &shared).await;
         assert!(

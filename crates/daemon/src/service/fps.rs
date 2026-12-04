@@ -78,13 +78,16 @@ pub(super) fn checked_host_fps(mut sample: w::Sample, now: u64) -> w::Sample {
 }
 
 pub(super) fn sample_expired(sample: &w::Sample, interval_ms: u32, now: u64) -> bool {
-    // Keep the snapshot and push-update expiry rules in sync with Android's MetricFormat.
+    sample.boottime_ms == 0 || sample.boottime_ms > now || now > valid_through(sample, interval_ms)
+}
+
+pub(super) fn valid_through(sample: &w::Sample, interval_ms: u32) -> u64 {
     let limit = if sample.metric_id == "fps" {
         (u64::from(interval_ms) + 2_000).max(3_000)
     } else {
         (u64::from(interval_ms) * 3).max(5_000)
     };
-    sample.boottime_ms == 0 || sample.boottime_ms > now || now - sample.boottime_ms > limit
+    sample.boottime_ms.saturating_add(limit)
 }
 
 pub(super) fn host_fps(user: &User, now: u64) -> Option<w::Sample> {

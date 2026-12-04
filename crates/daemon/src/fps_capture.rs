@@ -1,16 +1,26 @@
 use prost::Message;
-use stari_protocol::wire::{CaptureContent, CaptureOptions, FpsCapture, FpsCapturePoint};
+use stari_protocol::wire::{
+    CaptureContent, CaptureOptions, FpsCapture, FpsCapturePoint, FpsSummaryPage, FpsSummaryRow,
+    FpsSummarySource, Quality,
+};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const SAMPLE_INTERVAL_MS: u64 = 1_000;
 // Leave room for the enclosing response below the 256 KiB protocol limit.
 const PAGE_BYTES: usize = 224 * 1024;
+// Allow for JSON field names and up to six output bytes per escaped input byte
+// within the diagnostic reader's 2 MiB line limit.
+const MAX_EXPORT_POINT_BYTES: usize = 320 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Capture {
     generation: u64,
     next_sample_ms: u64,
     snapshot: FpsCapture,
-    points: Vec<FpsCapturePoint>,
+    points: Vec<Arc<FpsCapturePoint>>,
+    summary: OnceCell<Vec<FpsSummaryRow>>,
 }
 
 impl Capture {
@@ -59,6 +69,7 @@ impl Capture {
                 ..Default::default()
             },
             points: Vec::new(),
+            summary: OnceCell::new(),
         })
     }
 
@@ -117,27 +128,39 @@ impl Capture {
         if self.is_detailed() {
             return; // Detailed points are streamed to the journal.
         }
-        if point.encoded_len() + 5 > PAGE_BYTES {
+        if point.encoded_len() > MAX_EXPORT_POINT_BYTES {
             self.snapshot.skipped_points += 1;
             return;
         }
-        self.points.push(point);
+        self.points.push(Arc::new(point));
     }
 
     pub(crate) fn snapshot(&self) -> FpsCapture {
-        self.snapshot.clone()
+        self.snapshot
     }
 
-    pub(crate) fn page(&self, offset: usize) -> FpsCapture {
-        let mut page = self.snapshot();
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn export_snapshot(&self) -> (FpsCapture, Vec<Arc<FpsCapturePoint>>) {
+        (self.snapshot(), self.points.clone())
+    }
+
+    pub(crate) fn summary_page(&self, offset: usize) -> FpsSummaryPage {
+        let mut page = FpsSummaryPage {
+            started_boottime_ms: self.started(),
+            ..Default::default()
+        };
+        if self.snapshot.active {
+            return page;
+        }
         let mut bytes = 0;
-        for (index, point) in self.points.iter().enumerate().skip(offset) {
-            bytes += point.encoded_len() + 5;
+        let rows = self.summary.get_or_init(|| summarize(&self.points));
+        for (index, row) in rows.iter().enumerate().skip(offset) {
+            bytes += row.encoded_len() + 5;
             if bytes > PAGE_BYTES {
                 page.next_offset = index as u32;
                 break;
             }
-            page.points.push(point.clone());
+            page.rows.push(row.clone());
         }
         page
     }
@@ -155,6 +178,76 @@ impl Capture {
     }
 }
 
+#[derive(Default)]
+struct FpsStats {
+    timestamps: HashSet<u64>,
+    sum: f64,
+    peak: f64,
+}
+
+fn summarize(points: &[Arc<FpsCapturePoint>]) -> Vec<FpsSummaryRow> {
+    use FpsSummarySource::*;
+
+    let mut positions = HashMap::new();
+    let mut groups = Vec::<(_, FpsStats)>::new();
+    for point in points {
+        let app = point
+            .foreground
+            .as_ref()
+            .map_or("", |task| task.package_name.trim());
+        for candidate in &point.candidates {
+            let Some(sample) = &candidate.sample else {
+                continue;
+            };
+            if sample.quality() != Quality::Valid
+                || sample.source.trim().is_empty()
+                || !sample.value.is_finite()
+                || sample.value < 0.
+                || (app.is_empty()
+                    && !matches!(candidate.mode.as_str(), "panel_root" | "panel_systemui"))
+            {
+                continue;
+            }
+            let category = match (sample.source.as_str(), candidate.mode.as_str()) {
+                ("panel:framework.mode", _) => FpsSummaryDisplayMode,
+                ("surfaceflinger.latency", _) => FpsSummaryLayerLatency,
+                ("surfaceflinger.timestats", _) => FpsSummaryLayerTimestats,
+                (_, "task") => FpsSummaryTask,
+                (_, "timestats") => FpsSummaryLayer,
+                (_, "fpsgo") => FpsSummaryFpsgo,
+                (_, "panel_root") => FpsSummaryPanelRoot,
+                (_, "panel_systemui") => FpsSummaryPanelSystemui,
+                _ => FpsSummaryUnknown,
+            };
+            let raw = if category == FpsSummaryUnknown {
+                &sample.source
+            } else {
+                ""
+            };
+            let key = (app, category, raw);
+            let index = *positions.entry(key).or_insert_with(|| {
+                groups.push((key, FpsStats::default()));
+                groups.len() - 1
+            });
+            let stats = &mut groups[index].1;
+            if stats.timestamps.insert(sample.boottime_ms) {
+                stats.sum += sample.value;
+                stats.peak = stats.peak.max(sample.value);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((app, category, raw), stats)| FpsSummaryRow {
+            app: app.into(),
+            category: category as i32,
+            raw_source: raw.into(),
+            average: stats.sum / stats.timestamps.len() as f64,
+            peak: stats.peak,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 fn test_capture_options(duration_seconds: u32) -> CaptureOptions {
     CaptureOptions {
@@ -166,6 +259,131 @@ fn test_capture_options(duration_seconds: u32) -> CaptureOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stari_protocol::wire::{ForegroundTask, FpsCandidate, Sample};
+
+    fn point(
+        app: &str,
+        mode: &str,
+        time: u64,
+        value: f64,
+        source: &str,
+        quality: Quality,
+    ) -> FpsCapturePoint {
+        FpsCapturePoint {
+            foreground: Some(ForegroundTask {
+                package_name: app.into(),
+                ..Default::default()
+            }),
+            candidates: vec![FpsCandidate {
+                mode: mode.into(),
+                sample: Some(Sample {
+                    boottime_ms: time,
+                    value,
+                    source: source.into(),
+                    quality: quality as i32,
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn summary_deduplicates_valid_samples_and_preserves_source_groups() {
+        use FpsSummarySource::*;
+        use Quality::{Stale, Valid};
+        let mut capture = Capture::default();
+        assert!(capture.start(1000));
+        capture.points = [
+            point("game", "task", 1, 30., "task", Valid),
+            point("game", "task", 1, 80., "task", Valid),
+            point("game", "task", 2, 60., "task", Valid),
+            point("game", "task", 3, 120., "task", Stale),
+            point("game", "timestats", 2, 0., "timestats", Valid),
+            point("launcher", "task", 2, 90., "task", Valid),
+            point(
+                "game",
+                "panel_systemui",
+                1,
+                40.,
+                "panel:systemui.node",
+                Valid,
+            ),
+            point(
+                "game",
+                "panel_systemui",
+                2,
+                60.,
+                "panel:systemui.node",
+                Valid,
+            ),
+            point(
+                "game",
+                "panel_systemui",
+                3,
+                120.,
+                "panel:framework.mode",
+                Valid,
+            ),
+            point(
+                "game",
+                "panel_systemui",
+                4,
+                90.,
+                "panel:framework.mode",
+                Valid,
+            ),
+            point(
+                "",
+                "panel_root",
+                1,
+                48.,
+                "panel:/sys/panel/dynamic_fps",
+                Valid,
+            ),
+            point("", "task", 1, 45., "task", Valid),
+            point("game", "timestats", 1, 30., "surfaceflinger.latency", Valid),
+            point(
+                "game",
+                "timestats",
+                1,
+                60.,
+                "surfaceflinger.timestats",
+                Valid,
+            ),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        assert!(capture.summary_page(0).rows.is_empty());
+        assert!(capture.summary.get().is_none());
+        capture.stop(2_000);
+        let page = capture.summary_page(0);
+        assert_eq!(page.started_boottime_ms, 1000);
+        assert_eq!(page.next_offset, 0);
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|row| (row.app.as_str(), row.category(), row.average, row.peak))
+                .collect::<Vec<_>>(),
+            [
+                ("game", FpsSummaryTask, 45., 60.),
+                ("game", FpsSummaryLayer, 0., 0.),
+                ("launcher", FpsSummaryTask, 90., 90.),
+                ("game", FpsSummaryPanelSystemui, 50., 60.),
+                ("game", FpsSummaryDisplayMode, 105., 120.),
+                ("", FpsSummaryPanelRoot, 48., 48.),
+                ("game", FpsSummaryLayerLatency, 30., 30.),
+                ("game", FpsSummaryLayerTimestats, 60., 60.),
+            ]
+        );
+        let rows = capture.summary.get().unwrap();
+        assert_eq!(capture.summary_page(1).rows, page.rows[1..]);
+        assert!(std::ptr::eq(rows, capture.summary.get().unwrap()));
+        assert!(capture.start(2_001));
+        assert!(capture.summary.get().is_none());
+        assert!(capture.summary_page(0).rows.is_empty());
+    }
 
     #[test]
     fn detailed_mode_expires_six_minutes_after_start_without_growing_the_reply() {
@@ -180,7 +398,7 @@ mod tests {
             },
         );
         assert!(capture.snapshot().detailed);
-        assert!(capture.snapshot().points.is_empty());
+        assert!(capture.points.is_empty());
         assert_eq!(capture.deadline(2000), 361_000);
         assert!(capture.expire(361_000));
         assert_eq!(capture.snapshot().stopped_boottime_ms, 361_000);
@@ -224,46 +442,74 @@ mod tests {
     }
 
     #[test]
-    fn restart_rejects_late_jobs_and_large_capture_exports_in_bounded_pages() {
+    fn restart_rejects_late_jobs_and_keeps_the_previous_stream_snapshot() {
+        use std::io::{self, Write};
+
         let mut capture = Capture::default();
-        capture.start(1_000);
+        capture.start_mode(1_000, false, test_capture_options(600));
         let previous = capture.due(1_000).unwrap();
-        capture.stop(1_100);
-        capture.start(1_100);
-        let current = capture.due(1_100).unwrap();
-        let point = FpsCapturePoint {
-            boottime_ms: 1_500,
-            selection_reason: "0".repeat(10 * 1024),
-            ..Default::default()
-        };
-        capture.add(previous, point.clone());
-        assert!(capture.page(0).points.is_empty());
-        for _ in 0..220 {
-            capture.add(current, point.clone());
+        for index in 0..220 {
+            capture.add(
+                previous,
+                FpsCapturePoint {
+                    boottime_ms: 1_000 + index * SAMPLE_INTERVAL_MS,
+                    selection_reason: "0".repeat(if index == 0 { 230 * 1024 } else { 10 * 1024 }),
+                    ..Default::default()
+                },
+            );
         }
-        assert!(220 * point.encoded_len() > 2_000_000);
-        assert!(capture.active(1_500));
-        assert_eq!(capture.snapshot().skipped_points, 0);
+        capture.stop(230_000);
+        let (snapshot, points) = capture.export_snapshot();
+        assert_eq!(snapshot.skipped_points, 0);
+        capture.start(231_000);
         capture.add(
-            current,
+            previous,
             FpsCapturePoint {
-                selection_reason: "0".repeat(PAGE_BYTES),
-                ..point
+                boottime_ms: 231_000,
+                ..Default::default()
             },
         );
-        assert!(capture.active(1_500));
-        assert_eq!(capture.snapshot().skipped_points, 1);
-        let mut offset = 0;
-        let mut count = 0;
-        loop {
-            let page = capture.page(offset);
-            assert!(page.encoded_len() < stari_protocol::MAX_FRAME);
-            count += page.points.len();
-            if page.next_offset == 0 {
-                break;
+        assert!(capture.points.is_empty());
+
+        struct Interrupted(Vec<u8>);
+        impl Write for Interrupted {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let accepted = bytes
+                    .len()
+                    .min((256 * 1024_usize).saturating_sub(self.0.len()));
+                if accepted == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.0.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
             }
-            offset = page.next_offset as usize;
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
-        assert_eq!(count, 220);
+        let mut interrupted = Interrupted(Vec::new());
+        let result = crate::fps_export::write(&snapshot, &points, &mut interrupted);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let partial = String::from_utf8(interrupted.0).unwrap();
+        assert!(partial.lines().skip(2).any(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim_start_matches(',')).is_ok()
+        }));
+        assert!(!partial.contains("=== FPS capture complete ==="));
+
+        let mut output = Vec::new();
+        crate::fps_export::write(&snapshot, &points, &mut output).unwrap();
+        assert!(output.len() > 2_000_000);
+        let text = std::str::from_utf8(&output).unwrap();
+        let (_, body) = text.split_once('\n').unwrap();
+        let (body, footer) = body.split_once("\n@").unwrap();
+        let document: serde_json::Value = serde_json::from_str(body).unwrap();
+        let rows = document["points"].as_array().unwrap();
+        assert_eq!(rows.len(), 220);
+        assert_eq!(
+            rows[0]["selection_reason"].as_str().unwrap().len(),
+            230 * 1024
+        );
+        assert_eq!(rows[219]["boottime_ms"], 220_000);
+        assert!(footer.ends_with("=== FPS capture complete ===\n"));
     }
 }

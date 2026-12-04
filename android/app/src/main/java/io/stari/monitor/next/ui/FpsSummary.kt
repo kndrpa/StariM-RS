@@ -17,38 +17,19 @@ import kotlinx.coroutines.CancellationException
 
 internal data class FpsSummary(val app: String, val source: String, val average: Double, val peak: Double)
 
-internal fun summarizeFps(points: List<Monitor.FpsCapturePoint>): List<FpsSummary> {
-    val groups = linkedMapOf<Pair<String, String>, MutableMap<Long, Double>>()
-    for (point in points) {
-        val packageName = point.foreground.packageName
-        // Diagnostic sources keep recording even when the monitor's FPS item is off.
-        for (candidate in point.candidatesList) {
-            val sample = candidate.sample
-            if (sample.quality != Monitor.Quality.VALID || sample.source.isBlank() ||
-                !sample.value.isFinite() || sample.value < 0
-            ) continue
-            val app = if (packageName.isNotBlank()) packageName else when (candidate.mode) {
-                "panel_root", "panel_systemui" -> "无前台应用"
-                else -> continue
-            }
-            val source = when {
-                sample.source == "panel:framework.mode" -> "显示模式刷新率"
-                sample.source == "surfaceflinger.latency" -> "应用图层（呈现时间戳）"
-                sample.source == "surfaceflinger.timestats" -> "应用图层（TimeStats）"
-                candidate.mode == "task" -> "系统任务"
-                candidate.mode == "timestats" -> "应用图层"
-                candidate.mode == "fpsgo" -> "联发科 FPSGO"
-                candidate.mode == "panel_root" -> "面板实测刷新率（Root）"
-                candidate.mode == "panel_systemui" -> "面板实测刷新率（SystemUI）"
-                else -> sample.source
-            }
-            groups.getOrPut(app to source, ::linkedMapOf).putIfAbsent(sample.boottimeMs, sample.value)
-        }
+internal fun Monitor.FpsSummaryRow.toDisplaySummary(): FpsSummary {
+    val source = when (category) {
+        Monitor.FpsSummarySource.FPS_SUMMARY_DISPLAY_MODE -> "显示模式刷新率"
+        Monitor.FpsSummarySource.FPS_SUMMARY_LAYER_LATENCY -> "应用图层（呈现时间戳）"
+        Monitor.FpsSummarySource.FPS_SUMMARY_LAYER_TIMESTATS -> "应用图层（TimeStats）"
+        Monitor.FpsSummarySource.FPS_SUMMARY_TASK -> "系统任务"
+        Monitor.FpsSummarySource.FPS_SUMMARY_LAYER -> "应用图层"
+        Monitor.FpsSummarySource.FPS_SUMMARY_FPSGO -> "联发科 FPSGO"
+        Monitor.FpsSummarySource.FPS_SUMMARY_PANEL_ROOT -> "面板实测刷新率（Root）"
+        Monitor.FpsSummarySource.FPS_SUMMARY_PANEL_SYSTEMUI -> "面板实测刷新率（SystemUI）"
+        else -> rawSource.ifBlank { "来源未知" }
     }
-    return groups.map { (key, samples) ->
-        val values = samples.values
-        FpsSummary(key.first, key.second, values.average(), values.max())
-    }
+    return FpsSummary(app.ifBlank { "无前台应用" }, source, average, peak)
 }
 
 @Composable

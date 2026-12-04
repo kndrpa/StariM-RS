@@ -17,8 +17,10 @@ import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.data.ConnectionStatus
 import io.stari.monitor.next.data.MonitorState
 import io.stari.monitor.next.protocol.Monitor
+import io.stari.monitor.next.root.IRootBackend
 import io.stari.monitor.next.root.RootBackendManager
 import io.stari.monitor.next.root.SystemUiIdentity
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -62,7 +64,9 @@ object DiagnosticBundle {
             collectionStatus["state.json"] = "partial"
         }
         fun collect(name: String, block: () -> String) {
-            val value = try { block() } catch (error: Exception) {
+            val value = try { block() } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
                 errors += "$name: $error"
                 collectionStatus[name] = "failed"
                 if (name.endsWith(".json")) JSONObject().put("error", error.toString()).toString(2)
@@ -74,6 +78,40 @@ object DiagnosticBundle {
             archive.manifest(captured, errors.size, collectionStatus, collectedAt)
             return errors.size
         }
+        fun openRootPipe(request: (IRootBackend, ParcelFileDescriptor) -> Unit): ParcelFileDescriptor? {
+            val backend = RootBackendManager.connectedForDiagnostics() ?: return null
+            check(backend.rootUid() == 0 && backend.buildNumber() == BuildConfig.VERSION_CODE) { "Root 服务身份或版本不符" }
+            val pair = ParcelFileDescriptor.createPipe()
+            try { pair[1].use { request(backend, it) } }
+            catch (error: Exception) {
+                runCatching { pair[0].close() }
+                throw error
+            }
+            return pair[0]
+        }
+        val capture = fpsCapture?.takeIf { it.startedBoottimeMs != 0L }
+        var fpsSummary = ""
+        fun markFpsFailure(issue: String, written: Boolean) {
+            val name = FpsCaptureExport.FILE
+            errors += "$name: $issue"
+            collectionStatus[name] = if (written) "partial" else "failed"
+            if (!written) collectedAt[name] = Instant.now()
+        }
+        if (capture != null && !capture.detailed) {
+            val input = try {
+                openRootPipe { backend, output -> backend.diagnosticFpsCapture(output, capture.startedBoottimeMs) }
+                    ?: throw java.io.IOException("Root 服务未连接")
+            } catch (error: Exception) {
+                markFpsFailure(error.toString(), false)
+                null
+            }
+            if (input != null) {
+                val export = FpsCaptureExport.copy(input, archive)
+                fpsSummary = export.summary
+                if (!export.complete) markFpsFailure("帧率记录已切换或导出不完整", export.written)
+            }
+        }
+        if (captureFailure != null) markFpsFailure(captureFailure, false)
         val oldest = captured.toEpochMilli() - AppTimeline.MAX_AGE_MS
         val appRecords = try { AppTimeline.lines() } catch (error: Exception) {
             errors += "timeline.jsonl: $error"
@@ -82,21 +120,14 @@ object DiagnosticBundle {
         fun visitRootTimeline(detailed: Boolean, consume: (String) -> Boolean) {
             val name = if (detailed) "recording.jsonl" else "timeline.jsonl"
             val input = try {
-                val backend = RootBackendManager.connectedForDiagnostics()
-                if (backend == null) {
+                val pipe = openRootPipe { backend, output -> backend.diagnosticTimeline(output, detailed, incidentAt) }
+                if (pipe == null) {
                     if (!detailed) errors += "$name: Root 服务未连接，仅保留应用历史"
                     collectionStatus[name] = if (detailed) "unavailable" else "partial"
                     collectedAt[name] = Instant.now()
                     return
                 }
-                check(backend.rootUid() == 0 && backend.buildNumber() == BuildConfig.VERSION_CODE) { "Root 服务身份或版本不符" }
-                val pair = ParcelFileDescriptor.createPipe()
-                try { pair[1].use { backend.diagnosticTimeline(it, detailed) } }
-                catch (error: Exception) {
-                    runCatching { pair[0].close() }
-                    throw error
-                }
-                pair[0]
+                pipe
             } catch (error: Exception) {
                 errors += "$name: $error"
                 collectionStatus[name] = if (detailed) "failed" else "partial"
@@ -106,7 +137,7 @@ object DiagnosticBundle {
             var footer = false
             var invalidLine = false
             val limit = if (detailed) null else 14_001_024
-            val result = DiagnosticPipe.lines(input, limit) { line ->
+            val result = DiagnosticPipe.lines(input, limit, requireNewline = detailed) { line ->
                 if (line.isNotBlank()) {
                     footer = line == TimelineExport.COMPLETE
                     if (!footer && !consume(line)) invalidLine = true
@@ -146,15 +177,6 @@ object DiagnosticBundle {
                 if (state.snapshot?.detailedCapture == true) "in_progress" else "interrupted")
         }
         val timelineSummary = TimelineExport.summary(timeline, incidentAt, incidentDescription)
-        val capture = fpsCapture?.takeIf { it.startedBoottimeMs != 0L }
-        if (capture != null && !capture.detailed) {
-            archive.open("fps-capture.json").bufferedWriter(Charsets.UTF_8).use { FpsCaptureExport.writeJson(capture, it) }
-        }
-        if (captureFailure != null) {
-            errors += "fps-capture.json: $captureFailure"
-            collectionStatus["fps-capture.json"] = if (capture != null) "partial" else "failed"
-            if (capture == null) collectedAt["fps-capture.json"] = Instant.now()
-        }
         collect("environment.json") {
             JSONObject().apply {
                 put("captured_at", captured.toString()); put("timezone", ZoneId.systemDefault().id)
@@ -291,6 +313,12 @@ object DiagnosticBundle {
                             errors += "root.txt: diagnostic stream incomplete; see root.txt"
                             collectionStatus["root.txt"] = "partial"
                         }
+                        result.text.lineSequence().any {
+                            it.startsWith("kernel_nodes_error ") || it == "kernel_nodes_status=incomplete"
+                        } -> {
+                            errors += "root.txt: kernel evidence incomplete; see root.txt"
+                            collectionStatus["root.txt"] = "partial"
+                        }
                         else -> {
                             collectionStatus["root.txt"] = "stream_complete"
                         }
@@ -315,8 +343,8 @@ object DiagnosticBundle {
         archive.text("collection-errors.txt", if (errors.isEmpty()) "No collection errors. Individual node/command failures are recorded in their sections.\n" else errors.joinToString("\n", postfix = "\n"))
         archive.text("report.txt", buildString {
             append(diagnostics.summary("${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE}", moduleStatus))
-            capture?.takeUnless { it.detailed }?.let { append(FpsCaptureExport.summary(it)) }
-            recording.summary?.let { append(it.report()) }
+            append(fpsSummary)
+            recording.summary?.let { append(TimelineExport.recordingReport(it)) }
             appendLine("导出时间：$captured (${ZoneId.systemDefault()})")
             if (errors.isNotEmpty()) appendLine("采集缺项：${errors.size} 项，见 collection-errors.txt")
             appendLine("快照：session=${state.snapshot?.sessionId ?: "none"} revision=${state.snapshot?.revision ?: "none"} sequence=${state.sequence}")
@@ -346,37 +374,40 @@ object DiagnosticBundle {
         return finish()
     }
 
-    internal data class RecordingWrite(val summary: TimelineExport.RecordingSummary?) {
-        val written get() = summary != null
-        val stopped get() = summary?.stopped == true
+    internal data class RecordingWrite(val written: Boolean, val summary: JSONObject?) {
+        val stopped get() = summary != null && !summary.isNull("stop")
     }
 
     internal fun writeRecording(archive: DiagnosticArchive, expectedStart: Long?,
         visit: ((String) -> Boolean) -> Unit): RecordingWrite {
         var sawFirstRecord = false
         var writer: BufferedWriter? = null
-        var summary: TimelineExport.RecordingSummary? = null
+        var summary: JSONObject? = null
         try {
             visit { line ->
-                val entry = TimelineExport.parse(line) ?: return@visit false
+                if (line.startsWith('@')) {
+                    if (writer == null) return@visit true
+                    summary = try { JSONObject(line.substring(1)) }
+                    catch (_: org.json.JSONException) { return@visit false }
+                    return@visit true
+                }
                 if (!sawFirstRecord) {
+                    val entry = TimelineExport.parse(line) ?: return@visit false
                     sawFirstRecord = true
                     if (entry.kind == "recording_started" &&
                         (expectedStart == null || entry.data.optLong("started_ms") == expectedStart)) {
                         writer = archive.open("recording.jsonl").bufferedWriter()
-                        summary = TimelineExport.RecordingSummary(entry)
                     }
                 }
                 val output = writer ?: return@visit true
                 output.write(line)
                 output.write('\n'.code)
-                summary?.include(entry)
                 true
             }
         } finally {
             writer?.close()
         }
-        return RecordingWrite(summary)
+        return RecordingWrite(writer != null, summary)
     }
 
     private fun writeArchive(context: Context, captured: Instant,
@@ -387,7 +418,9 @@ object DiagnosticBundle {
         val stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneId.systemDefault()).format(captured)
         val archive = File(folder, "stari-diagnostics-$stamp-${UUID.randomUUID().toString().take(8)}.zip")
         val missing = try {
-            ZipOutputStream(archive.outputStream().buffered()).use { write(DiagnosticArchive(it)) }
+            ZipOutputStream(archive.outputStream().buffered()).use { write(DiagnosticArchive(it)) }.also {
+                if (Thread.currentThread().isInterrupted) throw CancellationException("Diagnostic export cancelled")
+            }
         } catch (error: Exception) { archive.delete(); throw error }
         DiagnosticLog.event("diagnostic", "archive complete bytes=${archive.length()} missing=$missing")
         return archive

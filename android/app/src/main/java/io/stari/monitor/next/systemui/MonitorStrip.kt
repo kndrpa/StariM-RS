@@ -29,6 +29,19 @@ import kotlin.math.roundToInt
 private const val SHIFT_INTERVAL_MS = 30_000L
 private const val SHIFT_LIMIT_PX = 2
 
+internal fun sameStripReading(item: Monitor.Item, previous: Monitor.Sample, current: Monitor.Sample): Boolean {
+    if (previous.value.toBits() != current.value.toBits()) return false
+    return when (item.id) {
+        "cpu", "gpu" -> previous.hasUsage == current.hasUsage &&
+            previous.hasFrequency == current.hasFrequency &&
+            previous.minimum.toBits() == current.minimum.toBits() &&
+            previous.maximum.toBits() == current.maximum.toBits() && previous.valuesList == current.valuesList
+        "network" -> previous.valuesList == current.valuesList
+        "fps" -> true
+        else -> item.unit.isNotEmpty() || previous.unit == current.unit
+    }
+}
+
 /** Renders the same fixed-width cells in SystemUI and in the app preview. */
 internal class MonitorStrip(context: Context) : LinearLayout(context) {
     private val cells = mutableMapOf<String, Cell>()
@@ -404,11 +417,14 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         fun render(reading: Monitor.Sample?, connected: Boolean, now: Long) {
             val reported = MetricFormat.quality(reading, item.intervalMs, now)
             val isOld = !connected || reported == Monitor.Quality.STALE
-            if (reported == quality && faded == isOld && sample == reading) return
+            val previous = sample
+            val sameState = reported == quality && faded == isOld
+            if (sameState && previous === reading) return
             quality = reported
             faded = isOld
             sample = reading
             renderedAt = now
+            if (sameState && previous != null && reading != null && sameStripReading(item, previous, reading)) return
             if (reading == null || (reported != Monitor.Quality.VALID && reported != Monitor.Quality.STALE)) {
                 val placeholder = if (reported == Monitor.Quality.WARMING_UP) "…" else "--"
                 value?.let { show(it, placeholder, .55f) }

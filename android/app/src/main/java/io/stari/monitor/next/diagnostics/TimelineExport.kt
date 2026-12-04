@@ -20,80 +20,39 @@ internal object TimelineExport {
 
     data class Line(val text: String, val wall: Long, val boot: Long)
 
-    class RecordingSummary(first: Entry) {
-        private val startedWall = first.wall
-        private val content = first.data.optString("content")
-        private val startBoot = first.data.optLong("started_ms").takeIf { it > 0 } ?: first.boot
-        private val availableMetrics = sortedSetOf<String>()
-        private val sources = sortedMapOf<String, Int>()
-        private val scenes = mutableListOf<Scene>()
-        private var omittedScenes = 0
-        private var previousScene: Pair<Long, String>? = null
-        private var hardwareCount = 0
-        private var fpsCount = 0
-        private var stopReason: String? = null
-        private var endBoot = startBoot
-        val stopped get() = stopReason != null
-
-        private data class Scene(val label: String, var from: Long, var to: Long, var points: Int = 1)
-
-        fun include(entry: Entry) {
-            endBoot = maxOf(endBoot, entry.boot)
-            val data = entry.data
-            when (entry.kind) {
-                "recording_stopped" -> stopReason = data.optString("reason")
-                "readings" -> {
-                    hardwareCount++
-                    data.optJSONArray("readings").objects().forEach { reading ->
-                        if (reading.optString("effective_quality") == "VALID") {
-                            reading.optString("metric").takeIf(String::isNotBlank)?.let(availableMetrics::add)
-                        }
-                    }
-                }
-                "fps_comparison" -> {
-                    fpsCount++
-                    val task = data.optJSONObject("foreground")
-                    val label = task?.optString("activity").orEmpty().ifBlank {
-                        task?.optString("package").orEmpty()
-                    }.ifBlank { "前台任务未知" } + (task?.optLong("task")?.takeIf { it > 0 }
-                        ?.let { " #$it" }).orEmpty()
-                    val key = data.optLong("foreground_generation") to label
-                    val stamp = data.optLong("sample_boot_ms").takeIf { it > 0 } ?: entry.boot
-                    if (key != previousScene) {
-                        previousScene = key
-                        if (scenes.size < 24) scenes += Scene(label, stamp, stamp)
-                        else omittedScenes++
-                    } else if (omittedScenes == 0) {
-                        scenes.last().apply { to = stamp; points++ }
-                    }
-                    val displayed = data.optJSONObject("displayed")
-                    if (displayed?.optString("quality") == "VALID") {
-                        val raw = displayed.optString("source")
-                        val source = if (raw.startsWith("panel:")) raw else raw.substringBefore(':')
-                        sources.merge(source.ifBlank { "未知" }, 1, Int::plus)
-                    }
-                }
-            }
+    fun recordingReport(summary: JSONObject) = buildString {
+        appendLine()
+        val stop = summary.optString("stop").takeUnless { summary.isNull("stop") || it.isBlank() }
+            ?.let { " · 结束原因 $it" }.orEmpty()
+        val started = format(summary.getLong("started_wall_ms"))
+        val seconds = summary.getLong("seconds")
+        appendLine("详细记录 · $started · $seconds 秒$stop")
+        val content = summary.getString("content")
+        if (content != "CAPTURE_FPS_ONLY") {
+            val count = summary.getInt("hardware_count")
+            val metrics = summary.getJSONArray("metrics")
+            appendLine("硬件快照 $count 条 · 有效项目 ${metricNames(List(metrics.length()) { metrics.getString(it) })}")
         }
-
-        fun report() = buildString {
-            appendLine()
-            val stop = stopReason?.takeIf(String::isNotBlank)?.let { " · 结束原因 $it" }.orEmpty()
-            appendLine("详细记录 · ${format(startedWall)} · ${seconds(endBoot)} 秒$stop")
-            if (content != "CAPTURE_FPS_ONLY") {
-                appendLine("硬件快照 $hardwareCount 条 · 有效项目 ${metricNames(availableMetrics.toList())}")
+        if (content != "CAPTURE_HARDWARE_ONLY") {
+            val count = summary.getInt("fps_count")
+            val sources = summary.getJSONObject("sources")
+            val keys = sources.keys().asSequence().sorted().toList()
+            appendLine("帧率对照 $count 条 · 监视条有效 ${keys.sumOf { sources.getInt(it) }} 条")
+            if (keys.isNotEmpty()) appendLine(keys.joinToString(" · ") {
+                "${it.ifBlank { "未知" }} ${sources.getInt(it)} 条"
+            })
+            summary.getJSONArray("scenes").objects().forEach { scene ->
+                val from = scene.getLong("from")
+                val to = scene.getLong("to")
+                val label = scene.getString("label")
+                val points = scene.getInt("count")
+                appendLine("  $from–$to 秒 · $label · $points 条")
             }
-            if (content != "CAPTURE_HARDWARE_ONLY") {
-                appendLine("帧率对照 $fpsCount 条 · 监视条有效 ${sources.values.sum()} 条")
-                if (sources.isNotEmpty()) appendLine(sources.entries.joinToString(" · ") { "${it.key} ${it.value} 条" })
-                for (scene in scenes) {
-                    appendLine("  ${seconds(scene.from)}–${seconds(scene.to)} 秒 · ${scene.label} · ${scene.points} 条")
-                }
-                if (omittedScenes > 0) appendLine("另有 $omittedScenes 段前台切换，见 recording.jsonl")
-            }
+            val omitted = summary.getInt("omitted_scenes")
+            if (omitted > 0) appendLine("另有 $omitted 段前台切换，见 recording.jsonl")
         }
-
-        private fun seconds(at: Long): Long = (at - startBoot).coerceAtLeast(0) / 1000
+        val nearIncident = summary.getInt("near_incident")
+        if (nearIncident > 0) appendLine("问题标记前 60 秒至后 30 秒内有 $nearIncident 条详细记录")
     }
 
     fun parse(line: String): Entry? {

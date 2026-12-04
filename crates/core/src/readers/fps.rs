@@ -1,4 +1,4 @@
-use super::{Collector, base, boottime_ms, missing};
+use super::{Collector, FPSGO_PATHS, base, boottime_ms, missing, panel_node_paths};
 use stari_protocol::wire::{FpsEvidence, Quality, Sample};
 use std::{
     fmt::Write,
@@ -13,10 +13,7 @@ impl Collector {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("card") {
                 let base = format!("/sys/class/drm/{name}");
-                for path in [
-                    format!("{base}/measured_fps"),
-                    format!("{base}/panel/measured_fps"),
-                ] {
+                for path in panel_node_paths(&base) {
                     if self.read(&path).is_ok() && !self.panel_fps_paths.contains(&path) {
                         self.panel_fps_paths.push(path);
                     }
@@ -24,10 +21,7 @@ impl Collector {
                 let device = format!("{base}/device");
                 for child in self.entries(&device) {
                     let child = child.file_name().to_string_lossy().to_string();
-                    for path in [
-                        format!("{device}/{child}/measured_fps"),
-                        format!("{device}/{child}/panel/measured_fps"),
-                    ] {
+                    for path in panel_node_paths(&format!("{device}/{child}")) {
                         if self.read(&path).is_ok() && !self.panel_fps_paths.contains(&path) {
                             self.panel_fps_paths.push(path);
                         }
@@ -155,7 +149,7 @@ impl Collector {
         let mut fallback = None;
         let mut unrecognized = None;
         if let Some(index) = selected {
-            let path = &self.fpsgo_paths[index];
+            let path = FPSGO_PATHS[index];
             match read_table(self, path) {
                 Some(rate) if rate.0.is_some() => {
                     if matches!(rate.0, Some(FpsgoReading::Matched(_))) || now < self.fps_probe {
@@ -175,7 +169,7 @@ impl Collector {
         if now < self.fps_probe {
             return missing("fps", "No readable FPSGO source");
         }
-        for (index, path) in self.fpsgo_paths.iter().enumerate() {
+        for (index, &path) in FPSGO_PATHS.iter().enumerate() {
             if selected == Some(index) {
                 continue;
             }
@@ -202,11 +196,11 @@ impl Collector {
         if let Some((index, rate)) = fallback {
             self.fpsgo_selected = Some(index);
             self.fps_probe = now + Duration::from_secs(3);
-            return make_sample(&self.fpsgo_paths[index], rate);
+            return make_sample(FPSGO_PATHS[index], rate);
         }
         self.fps_probe = now + Duration::from_secs(30);
         if let Some((index, rate)) = unrecognized {
-            return make_sample(&self.fpsgo_paths[index], rate);
+            return make_sample(FPSGO_PATHS[index], rate);
         }
         missing("fps", "No readable FPSGO source")
     }

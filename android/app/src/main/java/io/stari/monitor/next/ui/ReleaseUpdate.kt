@@ -1,37 +1,26 @@
 package io.stari.monitor.next.ui
 
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.fromHtml
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.dp
+import com.mikepenz.markdown.model.State as MarkdownState
 import io.stari.monitor.next.BuildConfig
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URI
-import org.commonmark.ext.gfm.alerts.AlertsExtension
-import org.commonmark.parser.Parser
-import org.commonmark.renderer.html.HtmlRenderer
+import java.net.UnknownHostException
 import org.json.JSONArray
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import org.json.JSONException
 
 internal const val CHECK_UPDATES_PREF = "check_updates"
+internal const val GITHUB_RELEASES_URL = "$GITHUB_REPOSITORY_URL/releases"
 
-internal data class ReleaseUpdate(val tag: String, val notes: String) {
-    val url get() = "$GITHUB_REPOSITORY_URL/releases/tag/$tag"
+internal data class ReleaseUpdate(val tag: String, val notes: String, val parsedNotes: MarkdownState? = null) {
+    val url get() = "$GITHUB_RELEASES_URL/tag/$tag"
+
+    fun prepareNotes(): ReleaseUpdate =
+        if (notes.isBlank()) this else copy(parsedNotes = parseReleaseNotes(notes))
 }
 
 private val releaseTag = Regex(
@@ -71,6 +60,21 @@ private fun compareNumbers(left: String, right: String): Int {
     return if (length == 0) a.compareTo(b) else length
 }
 
+internal class ReleaseHttpException(val status: Int, val rateLimited: Boolean) :
+    IOException("GitHub Releases returned HTTP $status")
+
+internal fun updateFailureMessage(error: Exception): String = when (error) {
+    is ReleaseHttpException -> when {
+        error.rateLimited -> "GitHub 请求受限，请稍后重试"
+        error.status in 500..599 -> "GitHub 暂时无法响应"
+        else -> "GitHub 检查失败（${error.status}）"
+    }
+    is SocketTimeoutException -> "连接 GitHub 超时"
+    is UnknownHostException, is ConnectException -> "无法连接 GitHub，请检查网络"
+    is JSONException -> "无法读取 GitHub 的版本信息"
+    else -> "检查更新失败，请稍后重试"
+}
+
 internal fun readReleaseUpdate(): ReleaseUpdate? {
     val repository = GITHUB_REPOSITORY_URL.removePrefix("https://github.com/")
     var newest: ReleaseUpdate? = null
@@ -85,7 +89,12 @@ internal fun readReleaseUpdate(): ReleaseUpdate? {
             connection.useCaches = false
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             val status = connection.responseCode
-            if (status != HttpURLConnection.HTTP_OK) throw IOException("GitHub Releases returned HTTP $status")
+            if (status != HttpURLConnection.HTTP_OK) {
+                val rateLimited = status == 429 || status == HttpURLConnection.HTTP_FORBIDDEN &&
+                    (connection.getHeaderField("X-RateLimit-Remaining") == "0" ||
+                        connection.getHeaderField("Retry-After") != null)
+                throw ReleaseHttpException(status, rateLimited)
+            }
             val releases = connection.inputStream.bufferedReader().use { JSONArray(it.readText()) }
             for (index in 0 until releases.length()) {
                 val release = releases.getJSONObject(index)
@@ -107,7 +116,8 @@ internal fun readReleaseUpdate(): ReleaseUpdate? {
 @Composable
 internal fun ReleaseUpdateDialog(update: ReleaseUpdate?, onDismiss: () -> Unit, onError: (String) -> Unit) {
     val uriHandler = LocalUriHandler.current
-    val openLink: (String) -> Unit = { link ->
+    val openLink: (String) -> Unit = open@{ link ->
+        if (link.isBlank()) return@open
         try {
             val url = URI.create(update?.url ?: GITHUB_REPOSITORY_URL).resolve(link)
             when (url.scheme?.lowercase()) {
@@ -129,47 +139,8 @@ internal fun ReleaseUpdateDialog(update: ReleaseUpdate?, onDismiss: () -> Unit, 
             onDismiss()
             update?.let { openLink(it.url) }
         },
-        content = update?.notes?.takeIf(String::isNotBlank)?.let { notes ->
-            { ReleaseNotes(notes, openLink) }
+        content = update?.parsedNotes?.let { notes ->
+            { ReleaseNotes(notes, update.notes, openLink) }
         },
     )
-}
-
-private val releaseNotesExtensions = listOf(
-    AlertsExtension.builder()
-        .addCustomType("NOTE", "说明")
-        .addCustomType("TIP", "提示")
-        .addCustomType("IMPORTANT", "重要")
-        .addCustomType("WARNING", "警告")
-        .addCustomType("CAUTION", "注意")
-        .build(),
-)
-private val releaseNotesParser = Parser.builder().extensions(releaseNotesExtensions).build()
-private val releaseNotesRenderer = HtmlRenderer.builder().extensions(releaseNotesExtensions)
-    .escapeHtml(true).sanitizeUrls(true).build()
-private val htmlCodeTag = Regex("""<code(?: class="[^"]*")?>""")
-
-internal fun releaseNotesHtml(notes: String): String =
-    releaseNotesRenderer.render(releaseNotesParser.parse(notes))
-        .replace(htmlCodeTag, "<tt>")
-        .replace("</code>", "</tt>")
-
-@Composable
-private fun ReleaseNotes(notes: String, openLink: (String) -> Unit) {
-    val material = LocalAppUiStyle.current == AppUiStyle.MATERIAL
-    val style = if (material) MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface)
-        else MiuixTheme.textStyles.body2.copy(color = MiuixTheme.colorScheme.onSurface)
-    val linkColor = if (material) MaterialTheme.colorScheme.primary else MiuixTheme.colorScheme.primary
-    val html = remember(notes) { releaseNotesHtml(notes) }
-    val currentOpenLink = rememberUpdatedState(openLink)
-    val text = remember(html, linkColor) {
-        AnnotatedString.fromHtml(
-            html,
-            TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)),
-        ) { link ->
-            val url = (link as? LinkAnnotation.Url)?.url
-            if (!url.isNullOrBlank()) currentOpenLink.value(url)
-        }
-    }
-    BasicText(text, Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()), style)
 }

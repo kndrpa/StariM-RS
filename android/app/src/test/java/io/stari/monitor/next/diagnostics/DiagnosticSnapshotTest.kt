@@ -69,28 +69,6 @@ class DiagnosticSnapshotTest {
         assertFalse(snapshot("panel", unavailable).canUseAutomaticFps)
     }
 
-    @Test
-    fun captureSummaryCountsDistinctSamplesAndIncludesActivity() {
-        val foreground = Monitor.ForegroundTask.newBuilder().setTaskId(7)
-            .setPackageName("com.example.game").setActivity("com.example.game/.Main").build()
-        fun point(stamp: Long, task: Monitor.ForegroundTask, sample: Monitor.Sample) =
-            Monitor.FpsCapturePoint.newBuilder().setBoottimeMs(stamp).setForeground(task)
-                .addCandidates(Monitor.FpsCandidate.newBuilder().setMode("task").setSample(sample)).build()
-        val active = fps.toBuilder().setBoottimeMs(10_000).setValue(60.0).build()
-        val paused = fps.toBuilder().setBoottimeMs(12_000).setValue(0.0).build()
-        val capture = Monitor.FpsCapture.newBuilder().setStartedBoottimeMs(10_000)
-            .addPoints(point(10_000, foreground, active))
-            .addPoints(point(11_000, foreground, active))
-            .addPoints(point(12_000, foreground, paused))
-            .addPoints(point(13_000, foreground.toBuilder().setActivity("com.example.game/.Settings").build(),
-                fps.toBuilder().setQuality(Monitor.Quality.WARMING_UP).build()))
-            .build()
-        val summary = FpsCaptureExport.summary(capture)
-        assertTrue(summary.contains("有效 3/3 · 中位数 30.00 fps · 2 个不同样本"))
-        assertTrue(summary.contains("有效 0/1"))
-        assertTrue(summary.contains("com.example.game/.Settings"))
-    }
-
     private fun snapshot(connected: Boolean = true, host: Monitor.HostReport? = null) = DiagnosticSnapshot(
         MonitorState(samples = mapOf("fps" to fps), host = host), ConnectionStatus(connected = connected), now, false,
     )

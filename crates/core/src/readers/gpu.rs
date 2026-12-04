@@ -9,6 +9,49 @@ pub(super) enum GpuVendor {
     Generic,
 }
 
+const GED_FREQUENCY: &str = "/sys/kernel/ged/hal/current_freqency";
+const GED_UTILIZATION: &str = "/sys/kernel/ged/hal/gpu_utilization";
+const GED_LOADING: &str = "/sys/module/ged/parameters/gpu_loading";
+const GED_DEBUG_UTILIZATION: &str = "/sys/kernel/debug/ged/hal/gpu_utilization";
+const MALI_UTILIZATION: &str = "/proc/mali/utilization";
+const MTK_MALI_UTILIZATION: &str = "/proc/mtk_mali/utilization";
+const KGSL_CLOCK_MHZ: &str = "/sys/class/kgsl/kgsl-3d0/clock_mhz";
+const KGSL_DEVFREQ: &str = "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq";
+const KGSL_CLOCK_HZ: &str = "/sys/class/kgsl/kgsl-3d0/cur_gpu_clock_freq";
+const KGSL_BUSY: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
+const KGSL_LOAD: &str = "/sys/class/kgsl/kgsl-3d0/gpu_load";
+
+pub(super) const GPU_FREQUENCY_PATHS: &[(&str, f64, GpuVendor)] = &[
+    (GED_FREQUENCY, 1000.0, GpuVendor::MediaTek),
+    (KGSL_CLOCK_MHZ, 1.0, GpuVendor::Qualcomm),
+    (KGSL_DEVFREQ, 1_000_000.0, GpuVendor::Qualcomm),
+    (KGSL_CLOCK_HZ, 1_000_000.0, GpuVendor::Qualcomm),
+];
+pub(super) const GPU_USAGE_PATHS: &[(&str, GpuVendor)] = &[
+    (GED_UTILIZATION, GpuVendor::MediaTek),
+    (GED_LOADING, GpuVendor::MediaTek),
+    (MTK_MALI_UTILIZATION, GpuVendor::MediaTek),
+    (GED_DEBUG_UTILIZATION, GpuVendor::MediaTek),
+    (KGSL_BUSY, GpuVendor::Qualcomm),
+    (KGSL_LOAD, GpuVendor::Qualcomm),
+    (MALI_UTILIZATION, GpuVendor::Generic),
+];
+
+// Keep evidence from earlier candidates if a later kernel read times out.
+pub(super) const GPU_DIAGNOSTIC_PATHS: &[&str] = &[
+    GED_FREQUENCY,
+    GED_UTILIZATION,
+    GED_LOADING,
+    GED_DEBUG_UTILIZATION,
+    MALI_UTILIZATION,
+    MTK_MALI_UTILIZATION,
+    KGSL_CLOCK_MHZ,
+    KGSL_DEVFREQ,
+    KGSL_CLOCK_HZ,
+    KGSL_BUSY,
+    KGSL_LOAD,
+];
+
 impl GpuVendor {
     fn allowed(self, profile: &str) -> bool {
         matches!(

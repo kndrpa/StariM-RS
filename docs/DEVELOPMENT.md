@@ -24,7 +24,7 @@
 
 Android 与 Rust 的 `build/`、`target/`、`.gradle/`、`.kotlin/` 是生成物或缓存。不要在这些目录维护源码；`android/local.properties` 是本机 SDK 路径，不提交。
 
-Android 代码集中在 `android/app/src/main/`。`MonitorViewModel.kt` 串行处理设置写入，`ProtocolFrames.kt` 为 App 和 SystemUI 连接提供统一的帧读写。`RootBackendManager.kt` 管理 Root 绑定，`BackendRootService.java` 检查 Binder 调用身份并交接文件描述符。`HostController.kt` 管理显示和订阅，`MonitorStrip.kt` 负责测量与绘制。Rust 的 `crates/core/src/readers/` 按指标采样，`service.rs` 管理会话，`service/settings.rs` 处理配置请求与修订检查，`service/sampler.rs` 调度采样，`service/fps.rs` 处理帧率，`storage.rs` 持久化，`android.rs` 接收 Root Binder 转交的文件描述符。
+Android 代码集中在 `android/app/src/main/`。`MonitorViewModel.kt` 串行处理设置写入，`ProtocolFrames.kt` 为 App 和 SystemUI 连接提供统一的帧读写。`RootBackendManager.kt` 管理 Root 绑定，`BackendRootService.kt` 检查 Binder 调用身份并交接文件描述符。`HostController.kt` 管理显示和订阅，`MonitorStrip.kt` 负责测量与绘制。Rust 的 `crates/core/src/readers/` 按指标采样，`service.rs` 管理会话，`service/settings.rs` 处理配置请求与修订检查，`service/sampler.rs` 调度采样，`service/fps.rs` 处理帧率，`storage.rs` 持久化，`android.rs` 接收 Root Binder 转交的文件描述符。
 
 ## 运行路径
 
@@ -120,7 +120,7 @@ SystemUI 分别上报前台任务的确认时间和帧率采样时间。静止�
 | --- | --- |
 | JDK | 使用 JDK 25，当前验证版本为 25.0.5 |
 | Android SDK | platform `android-37.2`、build-tools `37.0.0`、NDK `30.0.16248370` |
-| Rust | Rustup 的 stable 工具链，最低 1.99，Android 目标为 `aarch64-linux-android` |
+| Rust | Rustup 的 stable 工具链，最低 1.100，Android 目标为 `aarch64-linux-android` |
 | Python | 3.11 或更新版本 |
 
 Gradle 走项目的 Wrapper，Rust 依赖使用 `Cargo.lock`。构建脚本通过 SHA-256 校验 `.tools/` 中的 Protoc，缺失或校验失败时重新下载。Gradle、AGP 和 Kotlin 版本由 [Wrapper 配置](../android/gradle/wrapper/gradle-wrapper.properties)和 [Android 构建文件](../android/build.gradle.kts)指定。
@@ -162,5 +162,5 @@ cargo clean
 - 新增/修改传输字段：编辑 `protocol/monitor.proto`，同时检查 Rust `stari-protocol` 与 Java/Kotlin 生成代码消费者。
 - 新增/修改指标：先实现 `crates/core/src/readers.rs` 并补解析/无效/有效零测试，再更新配置默认值、订阅需求、UI 格式化、能力诊断和文档。
 - 修改显示设置：检查 `DisplayPage.kt`、`DisplayProfiles.kt`、Rust 布局校验与配置序列化、`HostController` 与 `MonitorStrip`；竖屏和横屏的每行项目数分别保存在各自的 `DisplayProfile` 中。项内偏移使用带符号的水平和垂直 dp 值。新增或缺省的行用 7 项和 2 dp 间距。
-- 修改 Root IPC 或权限时，同步 AIDL、Root Binder 与 Provider、`CallerPolicy` 和 Rust Android FD 入口，并测试拒绝路径。
+- 修改 Root IPC 或权限：同步 AIDL、Root Binder 与 Provider、`CallerPolicy`和 Rust Android FD 入口；拒绝路径也需测试。
 - Release 前运行完整 `scripts/build.ps1` 并检查 manifest。

@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
@@ -62,6 +63,8 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     private var checkedForUpdate = false
     private val _checkingUpdate = MutableStateFlow(false)
     internal val checkingUpdate = _checkingUpdate.asStateFlow()
+    private val _showReleasePageFallback = MutableStateFlow(false)
+    internal val showReleasePageFallback = _showReleasePageFallback.asStateFlow()
     private var manualUpdateRequested = false
     private val changes = Channel<suspend () -> Unit>(Channel.BUFFERED)
     private val appearancePreferences = application.getSharedPreferences("appearance", 0)
@@ -154,16 +157,20 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         _checkingUpdate.value = true
         viewModelScope.launch {
             try {
-                val update = withContext(Dispatchers.IO) { readReleaseUpdate() }
+                val release = withContext(Dispatchers.IO) { readReleaseUpdate() }
+                val update = release?.let { withContext(Dispatchers.Default) { it.prepareNotes() } }
                 checkedForUpdate = true
+                _showReleasePageFallback.value = false
                 if (manualUpdateRequested || appearancePreferences.getBoolean(CHECK_UPDATES_PREF, true)) {
                     _releaseUpdate.value = update
                 }
                 if (manualUpdateRequested && update == null) pendingMessages.trySend("当前已是最新版本")
-            } catch (_: IOException) {
-                if (manualUpdateRequested) showError("检查更新失败，请稍后重试")
-            } catch (_: JSONException) {
-                if (manualUpdateRequested) showError("检查更新失败，请稍后重试")
+            } catch (error: Exception) {
+                if (error !is IOException && error !is JSONException) throw error
+                if (manualUpdateRequested) {
+                    _showReleasePageFallback.value = true
+                    showError(updateFailureMessage(error))
+                }
             } finally {
                 manualUpdateRequested = false
                 _checkingUpdate.value = false
@@ -194,6 +201,10 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
 
     internal suspend fun observeSystemUiModule(poll: Boolean) {
         SystemUiModule.observeStatus(getApplication(), poll).collect(::updateSystemUiModule)
+    }
+
+    internal suspend fun refreshSystemUiModule() {
+        updateSystemUiModule(SystemUiModule.status(getApplication()))
     }
 
     private fun updateSystemUiModule(status: SystemUiModuleStatus) {
@@ -286,8 +297,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal suspend fun loadFpsSummary(): List<FpsSummary> = try {
-        val capture = repository.fpsCapture(Monitor.FpsCaptureAction.FPS_CAPTURE_GET)
-        if (capture.active) emptyList() else summarizeFps(capture.pointsList)
+        repository.fpsSummary().map { it.toDisplaySummary() }
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
@@ -334,12 +344,18 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                 val marker = _incidentAt.value
                 val description = diagnosticPreferences.getString("incident_description", "").orEmpty()
                 val moduleStatus = SystemUiModule.status(getApplication()).label
-                val archive = withContext(Dispatchers.IO) {
-                    DiagnosticBundle.create(getApplication(), capturedState, capturedConnection, previewEnabled,
-                        refreshFailure, capture, captureFailure, incidentAt = marker, incidentDescription = description,
-                        moduleStatus = moduleStatus)
+                var pendingArchive: File? = null
+                try {
+                    val archive = runInterruptible(Dispatchers.IO) {
+                        DiagnosticBundle.create(getApplication(), capturedState, capturedConnection, previewEnabled,
+                            refreshFailure, capture, captureFailure, incidentAt = marker, incidentDescription = description,
+                            moduleStatus = moduleStatus).also { pendingArchive = it }
+                    }
+                    _diagnosticDelivery.value = DiagnosticDelivery(archive, share)
+                    pendingArchive = null
+                } finally {
+                    pendingArchive?.delete()
                 }
-                _diagnosticDelivery.value = DiagnosticDelivery(archive, share)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { DiagnosticLog.error("diagnostic", "Export failed", error); showError(error.message ?: "日志导出失败") }
             finally { _diagnosticBusy.value = false }

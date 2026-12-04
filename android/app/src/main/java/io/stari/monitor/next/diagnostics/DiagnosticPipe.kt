@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 
@@ -15,12 +16,13 @@ internal object DiagnosticPipe {
         val complete get() = issue.isEmpty() && !skippedLine
     }
 
-    fun lines(fd: ParcelFileDescriptor, limitBytes: Int?, consume: (String) -> Unit): Read {
+    fun lines(fd: ParcelFileDescriptor, limitBytes: Int?, maxLineBytes: Int = MAX_LINE_BYTES,
+        requireNewline: Boolean = false, consume: (String) -> Unit): Read {
         val line = ByteArrayOutputStream()
         var oversized = false
         var skipped = false
         fun append(chunk: ByteArray, start: Int, end: Int) {
-            if (line.size() + end - start > MAX_LINE_BYTES) oversized = true
+            if (line.size() + end - start > maxLineBytes) oversized = true
             if (!oversized) line.write(chunk, start, end - start)
         }
         fun finishLine() {
@@ -40,7 +42,9 @@ internal object DiagnosticPipe {
             }
             append(chunk, start, count)
         }
-        if (line.size() > 0 || oversized) finishLine()
+        if (line.size() > 0 || oversized) {
+            if (requireNewline) skipped = true else finishLine()
+        }
         return result.copy(skippedLine = skipped)
     }
 
@@ -56,16 +60,17 @@ internal object DiagnosticPipe {
             }
             val descriptors = arrayOf(poll)
             while (limitBytes == null || bytes < limitBytes) {
+                if (Thread.currentThread().isInterrupted) throw CancellationException("Diagnostic export cancelled")
                 val remaining = deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0) return Read(bytes, "[Root collection timed out]")
                 val count = try {
-                    if (Os.poll(descriptors, remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()) == 0) {
-                        return Read(bytes, "[Root collection timed out]")
-                    }
+                    // The native poll is not interrupted reliably by Thread.interrupt().
+                    if (Os.poll(descriptors, remaining.coerceAtMost(250).toInt()) == 0) continue
                     if (poll.revents.toInt() and OsConstants.POLLNVAL != 0) throw IOException("Invalid Root diagnostic FD")
                     val size = if (limitBytes == null) chunk.size else minOf(chunk.size.toLong(), limitBytes - bytes).toInt()
                     input.read(chunk, 0, size)
                 } catch (error: Exception) {
+                    if (Thread.currentThread().isInterrupted) throw CancellationException("Diagnostic export cancelled", error)
                     return Read(bytes, "[Root stream incomplete: $error]")
                 }
                 if (count < 0) return Read(bytes)

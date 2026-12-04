@@ -19,10 +19,16 @@ object MetricFormat {
         if (sample == null) return Monitor.Quality.UNAVAILABLE
         val reported = sample.quality
         if (reported != Monitor.Quality.VALID) return reported
+        return if (isCurrent(sample, intervalMs, now)) Monitor.Quality.VALID else Monitor.Quality.STALE
+    }
+
+    fun isCurrent(sample: Monitor.Sample, intervalMs: Int, now: Long): Boolean {
         val age = ageMs(sample.boottimeMs, now)
+        if (age < 0) return false
+        if (sample.hasValidThroughBoottimeMs()) return now <= sample.validThroughBoottimeMs
         val limit = if (sample.metricId == "fps") maxOf(3_000L, intervalMs + 2_000L)
             else maxOf(5_000L, intervalMs * 3L)
-        return if (age < 0 || age > limit) Monitor.Quality.STALE else Monitor.Quality.VALID
+        return age <= limit
     }
 
     fun number(value: Double, mode: Int): String {

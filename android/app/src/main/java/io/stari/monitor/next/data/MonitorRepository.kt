@@ -121,22 +121,26 @@ class MonitorRepository(private val scope: CoroutineScope, context: Context) {
         options?.let { request.setCaptureOptions(it) }
         val response = client.request(request)
         if (!response.hasFpsCapture()) throw IOException("后端未返回帧率记录")
-        val capture = response.fpsCapture
-        if (action != Monitor.FpsCaptureAction.FPS_CAPTURE_GET || capture.nextOffset == 0) return capture
-        val combined = capture.toBuilder()
-        var offset = capture.nextOffset
-        while (offset != 0) {
-            val cursor = Monitor.CaptureCursor.newBuilder()
-                .setStartedBoottimeMs(capture.startedBoottimeMs).setOffset(offset)
-            val page = client.request(Monitor.Request.newBuilder().setFpsCapture(action).setCaptureCursor(cursor))
-            if (!page.hasFpsCapture()) throw IOException("后端未返回帧率记录")
-            val next = page.fpsCapture
-            if (next.nextOffset != 0 && next.nextOffset <= offset) throw IOException("帧率记录分页无效")
-            combined.addAllPoints(next.pointsList)
-                .setActive(next.active).setSkippedPoints(next.skippedPoints).setStoppedBoottimeMs(next.stoppedBoottimeMs)
-            offset = next.nextOffset
-        }
-        return combined.clearNextOffset().build()
+        return response.fpsCapture
+    }
+
+    suspend fun fpsSummary(): List<Monitor.FpsSummaryRow> = buildList {
+        var cursor: Monitor.CaptureCursor? = null
+        do {
+            val request = Monitor.Request.newBuilder().setFpsSummary(true)
+            cursor?.let { request.setCaptureCursor(it) }
+            val response = client.request(request)
+            if (!response.hasFpsSummary()) throw IOException("后端未返回帧率摘要")
+            val page = response.fpsSummary
+            if (page.nextOffset != 0 && page.nextOffset <= (cursor?.offset ?: 0)) {
+                throw IOException("帧率摘要分页无效")
+            }
+            addAll(page.rowsList)
+            cursor = page.nextOffset.takeIf { it != 0 }?.let {
+                Monitor.CaptureCursor.newBuilder()
+                    .setStartedBoottimeMs(page.startedBoottimeMs).setOffset(it).build()
+            }
+        } while (cursor != null)
     }
 
     suspend fun sendLayoutPreview(preview: Monitor.LayoutPreview) {

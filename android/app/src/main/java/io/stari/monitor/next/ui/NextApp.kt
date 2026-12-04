@@ -97,6 +97,8 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.stari.monitor.next.data.ConnectionStatus
+import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
+import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.layout.customTextColor
 import io.stari.monitor.next.layout.DisplayProfiles
@@ -255,10 +257,16 @@ private fun MonitorApplication(
         MiuixTheme.colorScheme.surface,
     )
     var restartSystemUi by rememberSaveable { mutableStateOf(false) }
+    var showHomeSystemUiAction by rememberSaveable { mutableStateOf(false) }
+    var pendingHomeAction by remember { mutableStateOf<HomeSystemUiAction?>(null) }
+    var dismissedHomeAction by remember { mutableStateOf(HomeSystemUiAction.RESTART) }
     val reloadingMonitor by model.reloadingMonitor.collectAsStateWithLifecycle()
     val restartingSystemUi by model.restartingSystemUi.collectAsStateWithLifecycle()
     val module by model.systemUiModule.collectAsStateWithLifecycle()
     val recoveryPid by model.reloadRecoveryPid.collectAsStateWithLifecycle()
+    val reloadBackendReady by remember(state) {
+        derivedStateOf { state.value.snapshot?.isReloadBackendReady() == true }
+    }
     val requestSystemUiRestart = {
         if (!reloadingMonitor && !restartingSystemUi) restartSystemUi = true
     }
@@ -273,7 +281,8 @@ private fun MonitorApplication(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val observeHomeModule = homeVisible && !simulating
     val pollModule = diagnosticsVisible || restartingSystemUi ||
-        (observeHomeModule && (module.canReload || module.restartSuggested || recoveryPid != null))
+        (observeHomeModule && (showHomeSystemUiAction || module.canReload ||
+            module.restartSuggested || module.reloading || recoveryPid != null))
     val observeModule = pollModule || observeHomeModule
     var moduleRefresh by remember { mutableIntStateOf(0) }
     LaunchedEffect(lifecycle, observeModule, pollModule, reloadingMonitor, moduleRefresh, connection.connected) {
@@ -443,9 +452,10 @@ private fun MonitorApplication(
                                                     page == 0 -> Dashboard(
                                                         config, state, connection, homeVisible, simulated,
                                                         module = module, reloadNeedsRecovery = recoveryPid != null,
-                                                        reloading = reloadingMonitor, restarting = restartingSystemUi,
+                                                        backendReady = reloadBackendReady,
+                                                        reloading = reloadingMonitor || module.reloading, restarting = restartingSystemUi,
                                                         previewShowing = preview?.let { stripProfile != null },
-                                                        onReload = model::reloadMonitor, onRestartSystemUi = requestSystemUiRestart,
+                                                        onOpenSystemUiAction = { showHomeSystemUiAction = true },
                                                         dark = dark, layout = homeLayout,
                                                         onOpenPermissions = { open(AppRoute.PERMISSIONS) },
                                                     )
@@ -568,7 +578,7 @@ private fun MonitorApplication(
     }
     WindowDialog(
         show = restartSystemUi,
-        title = "重启 SystemUI？",
+        title = "重启 SystemUI",
         onDismissRequest = { restartSystemUi = false },
         confirmText = "重启",
         onConfirm = {
@@ -576,7 +586,89 @@ private fun MonitorApplication(
             model.restartSystemUi()
         },
     )
-    ReleaseUpdateDialog(releaseUpdate.takeUnless { restartSystemUi }, model::dismissReleaseUpdate, model::showError)
+    val homeAction = homeSystemUiAction(
+        simulating, connection.connected, module, recoveryPid != null,
+        reloadBackendReady, reloadingMonitor, restartingSystemUi,
+    )
+    LaunchedEffect(pendingHomeAction) {
+        val requestedAction = pendingHomeAction ?: return@LaunchedEffect
+        try {
+            model.refreshSystemUiModule()
+            if (pendingHomeAction != requestedAction) return@LaunchedEffect
+            val currentAction = homeSystemUiAction(
+                simulating = model.preview.value != null,
+                rootConnected = model.connection.value.connected,
+                module = model.systemUiModule.value,
+                reloadNeedsRecovery = model.reloadRecoveryPid.value != null,
+                backendReady = model.state.value.snapshot?.isReloadBackendReady() == true,
+                reloading = model.reloadingMonitor.value,
+                restarting = model.restartingSystemUi.value,
+            )
+            if (requestedAction != currentAction) return@LaunchedEffect
+            dismissedHomeAction = requestedAction
+            showHomeSystemUiAction = false
+            when (currentAction) {
+                HomeSystemUiAction.RELOAD -> model.reloadMonitor()
+                HomeSystemUiAction.RESTART, HomeSystemUiAction.RESTART_REQUIRED,
+                HomeSystemUiAction.RESTART_RECOVERY -> model.restartSystemUi()
+                else -> Unit
+            }
+        } finally {
+            if (pendingHomeAction == requestedAction) pendingHomeAction = null
+        }
+    }
+    val shownHomeAction = if (showHomeSystemUiAction) homeAction else dismissedHomeAction
+    WindowDialog(
+        show = showHomeSystemUiAction,
+        title = shownHomeAction.title,
+        summary = shownHomeAction.summary,
+        onDismissRequest = {
+            dismissedHomeAction = shownHomeAction
+            showHomeSystemUiAction = false
+            pendingHomeAction = null
+        },
+        confirmText = shownHomeAction.confirmText,
+        confirmEnabled = pendingHomeAction == null,
+        dismissText = if (shownHomeAction.confirmText == null) "关闭" else "取消",
+        onConfirm = { if (showHomeSystemUiAction && pendingHomeAction == null) pendingHomeAction = homeAction },
+    )
+    ReleaseUpdateDialog(
+        releaseUpdate.takeUnless { restartSystemUi || showHomeSystemUiAction },
+        model::dismissReleaseUpdate,
+        model::showError,
+    )
+}
+
+private enum class HomeSystemUiAction(val title: String, val summary: String, val confirmText: String? = null) {
+    RELOAD("重新加载监视器", "新版监视器将接管，SystemUI 会继续运行。", "重新加载"),
+    RESTART("重启 SystemUI", "状态栏和导航栏会短暂消失。", "重启"),
+    RESTART_REQUIRED("重启 SystemUI", "框架报告当前模块需要重启。状态栏和导航栏会短暂消失。", "重启"),
+    RESTART_RECOVERY("重启 SystemUI", "上次重新加载未完成，可重启系统界面恢复。状态栏和导航栏会短暂消失。", "重启"),
+    WAITING_BACKEND("等待重载就绪", "Root 后端正在准备，请稍候。"),
+    ROOT_UNAVAILABLE("Root 未连接", "连接 Root 后可操作 SystemUI。"),
+    RELOADING("正在重新加载监视器", "请等待重新加载完成。"),
+    RESTARTING("正在重启 SystemUI", "请等待系统界面恢复。"),
+    PREVIEW("应用内预览", "退出预览后可操作 SystemUI。"),
+}
+
+private fun homeSystemUiAction(
+    simulating: Boolean,
+    rootConnected: Boolean,
+    module: SystemUiModuleStatus,
+    reloadNeedsRecovery: Boolean,
+    backendReady: Boolean,
+    reloading: Boolean,
+    restarting: Boolean,
+): HomeSystemUiAction = when {
+    simulating -> HomeSystemUiAction.PREVIEW
+    reloading || module.reloading -> HomeSystemUiAction.RELOADING
+    restarting -> HomeSystemUiAction.RESTARTING
+    !rootConnected -> HomeSystemUiAction.ROOT_UNAVAILABLE
+    reloadNeedsRecovery -> HomeSystemUiAction.RESTART_RECOVERY
+    module.restartSuggested -> HomeSystemUiAction.RESTART_REQUIRED
+    module.canReload && !backendReady -> HomeSystemUiAction.WAITING_BACKEND
+    module.canReload -> HomeSystemUiAction.RELOAD
+    else -> HomeSystemUiAction.RESTART
 }
 
 private enum class AppRoute(val title: String) : NavKey {

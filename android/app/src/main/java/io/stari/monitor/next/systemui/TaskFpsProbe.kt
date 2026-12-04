@@ -153,15 +153,15 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
             taskReading = taskStatus(Monitor.Quality.ERROR, "前台任务查询失败，" + describe(error))
             return
         }
-        val activity = candidate?.info()?.let { it.topActivity ?: it.baseActivity }
-        val taskId = candidate?.info()?.taskId
+        val activity = candidate?.info?.let { it.topActivity ?: it.baseActivity }
+        val taskId = candidate?.info?.taskId
         if (activity == null || taskId == null || taskId < 0) {
             clearTask()
             taskReading = taskStatus(Monitor.Quality.UNAVAILABLE, "当前显示器未找到可用的前台任务")
             return
         }
 
-        val current = Foreground(taskId, activity, candidate.displayId())
+        val current = Foreground(taskId, activity, candidate.displayId)
         val previous = foreground
         if (previous != current) {
             if (previous == null || previous.taskId != current.taskId || previous.displayId != current.displayId ||

@@ -44,6 +44,7 @@ pub(super) async fn load_user(shared: &Shared, user: u32) -> io::Result<()> {
 
 pub(super) async fn handle(
     shared: &Shared,
+    key: u64,
     user: u32,
     id: u64,
     revision: u64,
@@ -64,6 +65,7 @@ pub(super) async fn handle(
             };
             commit(
                 shared,
+                key,
                 user,
                 id,
                 change.expected_revision,
@@ -82,6 +84,7 @@ pub(super) async fn handle(
             };
             commit(
                 shared,
+                key,
                 user,
                 id,
                 expected,
@@ -102,6 +105,7 @@ pub(super) async fn handle(
                 Ok(config) => {
                     commit(
                         shared,
+                        key,
                         user,
                         id,
                         expected,
@@ -121,7 +125,7 @@ pub(super) async fn handle(
                     revision,
                 );
             };
-            commit(shared, user, id, expected, SettingsChange::Restore).await
+            commit(shared, key, user, id, expected, SettingsChange::Restore).await
         }
         _ => unreachable!("Only settings requests are dispatched here"),
     }
@@ -135,6 +139,7 @@ enum SettingsChange {
 
 async fn commit(
     shared: &Shared,
+    key: u64,
     user: u32,
     id: u64,
     expected: u64,
@@ -192,7 +197,7 @@ async fn commit(
         return failure(id, "VALIDATION", error, revision);
     }
     if config == old.config {
-        return shared.lock().await.state(user, id);
+        return shared.lock().await.state(user, key, id);
     }
     let Some(next_revision) = revision.checked_add(1) else {
         return failure(id, "STORAGE", "Revision exhausted", revision);
@@ -292,5 +297,5 @@ async fn commit(
     s.broadcast_state(user);
     s.clear_layout(user);
     s.sampler_wakeup.send_replace(());
-    s.state(user, id)
+    s.state(user, key, id)
 }

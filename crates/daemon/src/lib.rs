@@ -4,6 +4,8 @@ pub mod service;
 pub mod storage;
 
 mod fps_capture;
+#[cfg(any(target_os = "android", test))]
+mod fps_export;
 mod timeline;
 mod timestats;
 

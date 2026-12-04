@@ -1,10 +1,13 @@
 mod battery;
 mod cpu;
+mod diagnostic;
 mod fps;
 mod gpu;
 mod system;
 
 use battery::BatteryReadings;
+pub use battery::battery_supplies;
+pub use diagnostic::write_diagnostic_nodes;
 use gpu::GpuVendor;
 use stari_protocol::wire::{Capability, Quality, Sample};
 use std::{
@@ -12,10 +15,39 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use system::parse_memory;
+
+const FPSGO_PATHS: &[&str] = &[
+    "/sys/kernel/fpsgo/fstb/fpsgo_status",
+    "/sys/kernel/debug/fpsgo/fstb/fpsgo_status",
+    "/proc/perfmgr/fstb/fpsgo_status",
+    "/proc/fpsgo/fstb/fpsgo_status",
+    "/sys/kernel/fpsgo_v3/fstb/fpsgo_status",
+    "/sys/kernel/fpsgo_v8/fstb/fpsgo_status",
+    "/sys/kernel/debug/fpsgo_v3/fstb/fpsgo_status",
+    "/proc/fpsgo_v3/fstb/fpsgo_status",
+    "/sys/kernel/fpsgo/fstb/fstb_info",
+    "/proc/perfmgr/fstb/fstb_info",
+];
+const PANEL_FPS_PATHS: &[&str] = &[
+    "/sys/class/drm/sde-crtc-0/measured_fps",
+    "/sys/class/graphics/fb0/measured_fps",
+    "/sys/class/drm/res_info_fps",
+    "/sys/devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/measured_fps",
+    "/sys/kernel/debug/dri/0/measured_fps",
+    "/sys/kernel/ged/hal/fps",
+    "/sys/kernel/debug/ged/hal/fps",
+];
+
+fn panel_node_paths(base: &str) -> [String; 2] {
+    [
+        format!("{base}/measured_fps"),
+        format!("{base}/panel/measured_fps"),
+    ]
+}
 
 // All paths are fixed or discovered beneath known kernel class directories. No
 // caller-supplied path, subprocess, recursive scan or settings write is permitted.
@@ -32,7 +64,6 @@ pub struct Collector {
     gpu_selected_usage: Option<usize>,
     gpu_probe_freq: Instant,
     gpu_probe_usage: Instant,
-    fpsgo_paths: Vec<String>,
     panel_fps_paths: Vec<String>,
     fpsgo_selected: Option<usize>,
     fpsgo_foreground: String,
@@ -71,55 +102,20 @@ impl Collector {
             root,
             cpu: None,
             network: None,
-            gpu_freq: vec![
-                ("/sys/kernel/ged/hal/current_freqency".into(), 1000.0, GpuVendor::MediaTek),
-                ("/sys/class/kgsl/kgsl-3d0/clock_mhz".into(), 1.0, GpuVendor::Qualcomm),
-                (
-                    "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq".into(),
-                    1_000_000.0,
-                    GpuVendor::Qualcomm,
-                ),
-                (
-                    "/sys/class/kgsl/kgsl-3d0/cur_gpu_clock_freq".into(),
-                    1_000_000.0,
-                    GpuVendor::Qualcomm,
-                ),
-            ],
-            gpu_usage: vec![
-                ("/sys/kernel/ged/hal/gpu_utilization".into(), GpuVendor::MediaTek),
-                ("/sys/module/ged/parameters/gpu_loading".into(), GpuVendor::MediaTek),
-                ("/proc/mtk_mali/utilization".into(), GpuVendor::MediaTek),
-                ("/sys/kernel/debug/ged/hal/gpu_utilization".into(), GpuVendor::MediaTek),
-                ("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage".into(), GpuVendor::Qualcomm),
-                ("/sys/class/kgsl/kgsl-3d0/gpu_load".into(), GpuVendor::Qualcomm),
-                ("/proc/mali/utilization".into(), GpuVendor::Generic),
-            ],
+            gpu_freq: gpu::GPU_FREQUENCY_PATHS
+                .iter()
+                .map(|&(path, divisor, vendor)| (path.into(), divisor, vendor))
+                .collect(),
+            gpu_usage: gpu::GPU_USAGE_PATHS
+                .iter()
+                .map(|&(path, vendor)| (path.into(), vendor))
+                .collect(),
             gpu_profile: String::new(),
             gpu_selected_freq: None,
             gpu_selected_usage: None,
             gpu_probe_freq: Instant::now(),
             gpu_probe_usage: Instant::now(),
-            fpsgo_paths: vec![
-                "/sys/kernel/fpsgo/fstb/fpsgo_status".into(),
-                "/sys/kernel/debug/fpsgo/fstb/fpsgo_status".into(),
-                "/proc/perfmgr/fstb/fpsgo_status".into(),
-                "/proc/fpsgo/fstb/fpsgo_status".into(),
-                "/sys/kernel/fpsgo_v3/fstb/fpsgo_status".into(),
-                "/sys/kernel/fpsgo_v8/fstb/fpsgo_status".into(),
-                "/sys/kernel/debug/fpsgo_v3/fstb/fpsgo_status".into(),
-                "/proc/fpsgo_v3/fstb/fpsgo_status".into(),
-                "/sys/kernel/fpsgo/fstb/fstb_info".into(),
-                "/proc/perfmgr/fstb/fstb_info".into(),
-            ],
-            panel_fps_paths: vec![
-                "/sys/class/drm/sde-crtc-0/measured_fps".into(),
-                "/sys/class/graphics/fb0/measured_fps".into(),
-                "/sys/class/drm/res_info_fps".into(),
-                "/sys/devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/measured_fps".into(),
-                "/sys/kernel/debug/dri/0/measured_fps".into(),
-                "/sys/kernel/ged/hal/fps".into(),
-                "/sys/kernel/debug/ged/hal/fps".into(),
-            ],
+            panel_fps_paths: PANEL_FPS_PATHS.iter().map(|&path| path.into()).collect(),
             fpsgo_selected: None,
             fpsgo_foreground: String::new(),
             panel_fps_selected: None,
@@ -140,23 +136,11 @@ impl Collector {
         }
         c
     }
-    fn path(&self, path: &str) -> PathBuf {
-        self.root.join(path.trim_start_matches('/'))
-    }
     fn entries(&self, path: &str) -> Vec<fs::DirEntry> {
-        fs::read_dir(self.path(path))
-            .map(|v| v.filter_map(Result::ok).take(256).collect())
-            .unwrap_or_default()
+        entries_at(&self.root, path)
     }
     fn read(&self, path: &str) -> io::Result<String> {
-        let mut value = String::new();
-        fs::File::open(self.path(path))?
-            .take(65_537)
-            .read_to_string(&mut value)?;
-        if value.len() > 65_536 {
-            return Err(io::Error::other("kernel node exceeds limit"));
-        }
-        Ok(value)
+        read_at(&self.root, path)
     }
     fn number(&self, path: &str) -> Option<f64> {
         self.read(path)
@@ -178,7 +162,7 @@ impl Collector {
                 "network" => (self.network_available(), "/proc/net/dev", "Physical Wi-Fi/mobile/ethernet interfaces; excludes loopback/VPN to avoid double counting"),
                 "cpu_temperature" => (!self.thermal.is_empty(), "thermal_zone", "Uses identified CPU sensors first; falls back to identified SoC sensors"),
                 "fps" => (
-                    self.fpsgo_paths.iter().any(|p| self.read(p).is_ok()),
+                    FPSGO_PATHS.iter().any(|p| self.read(p).is_ok()),
                     "Framework task / MTK FPSGO",
                     "Panel FPS and SurfaceFlinger TimeStats can be selected in Settings",
                 ),
@@ -242,6 +226,23 @@ impl Collector {
             })
             .collect()
     }
+}
+
+fn entries_at(root: &Path, path: &str) -> Vec<fs::DirEntry> {
+    fs::read_dir(root.join(path.trim_start_matches('/')))
+        .map(|entries| entries.filter_map(Result::ok).take(256).collect())
+        .unwrap_or_default()
+}
+
+fn read_at(root: &Path, path: &str) -> io::Result<String> {
+    let mut value = String::new();
+    fs::File::open(root.join(path.trim_start_matches('/')))?
+        .take(65_537)
+        .read_to_string(&mut value)?;
+    if value.len() > 65_536 {
+        return Err(io::Error::other("kernel node exceeds limit"));
+    }
+    Ok(value)
 }
 
 fn base(id: &str, unit: &str, source: &str) -> Sample {

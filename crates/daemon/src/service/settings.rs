@@ -245,11 +245,15 @@ async fn commit(
         ),
         (
             "portrait_layout",
-            u.config.portrait_profile != config.portrait_profile,
+            u.config.portrait_profile != config.portrait_profile
+                || u.config.portrait_notifications != config.portrait_notifications
+                || u.config.portrait_controls != config.portrait_controls,
         ),
         (
             "landscape_layout",
-            u.config.landscape_profile != config.landscape_profile,
+            u.config.landscape_profile != config.landscape_profile
+                || u.config.landscape_notifications != config.landscape_notifications
+                || u.config.landscape_controls != config.landscape_controls,
         ),
         ("items", u.config.items != config.items),
         ("home", u.config.home_enabled != config.home_enabled),

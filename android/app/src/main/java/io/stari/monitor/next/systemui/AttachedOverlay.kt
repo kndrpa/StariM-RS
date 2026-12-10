@@ -24,9 +24,11 @@ internal class AttachedOverlay private constructor(
         private const val SYSTEM_UI_PANEL = 2024
         private val overlayTypes = intArrayOf(SYSTEM_UI_PANEL, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
 
-        fun attach(windows: WindowManager, monitor: MonitorStrip, offsetPx: Int): AttachedOverlay {
+        fun attach(windows: WindowManager, monitor: MonitorStrip, offsetPx: Int, freeItems: Boolean = false): AttachedOverlay {
             var failure: RuntimeException? = null
             for (type in overlayTypes) {
+                // A free-positioned item can span the screen. Keep the window trusted for touch passthrough.
+                if (freeItems && type != SYSTEM_UI_PANEL) break
                 val params = WindowManager.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -38,7 +40,7 @@ internal class AttachedOverlay private constructor(
                     y = offsetPx
                     layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                     fitInsetsTypes = 0
-                    title = "StariM RS"
+                    title = if (freeItems) "StariM RS Free Items" else "StariM RS"
                 }
                 monitor.translationY = 0f
                 monitor.setHostAlpha(1f)

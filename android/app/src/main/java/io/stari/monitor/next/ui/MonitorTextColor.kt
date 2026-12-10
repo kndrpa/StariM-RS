@@ -3,6 +3,7 @@ package io.stari.monitor.next.ui
 import android.graphics.Color as AndroidColor
 import android.util.DisplayMetrics
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,6 +48,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
@@ -68,6 +71,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.DisplaySlot
+import io.stari.monitor.next.layout.MetricLabelIcons
 import io.stari.monitor.next.layout.customTextColor
 import io.stari.monitor.next.protocol.Monitor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -87,6 +92,7 @@ private val hueColors = listOf(
 @Composable
 internal fun MonitorTextColorPreference(
     config: Monitor.Configuration,
+    slot: DisplaySlot,
     enabled: Boolean,
     onApply: (Monitor.MonitorTextColors) -> Unit,
 ) {
@@ -113,7 +119,7 @@ internal fun MonitorTextColorPreference(
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp))
     }
     if (open && enabled) {
-        MonitorTextColorDialog(config, light, dark, outline, onDismiss = { open = false }, onApply = onApply)
+        MonitorTextColorDialog(config, slot, light, dark, outline, onDismiss = { open = false }, onApply = onApply)
     }
 }
 
@@ -130,6 +136,7 @@ private fun ColorDot(argb: Int, outline: Color, description: String) {
 @Composable
 private fun MonitorTextColorDialog(
     config: Monitor.Configuration,
+    slot: DisplaySlot,
     savedLight: Int?,
     savedDark: Int?,
     outline: Color,
@@ -168,7 +175,7 @@ private fun MonitorTextColorDialog(
         ModeSelector(colorModes, if (dark) 1 else 0, Modifier.fillMaxWidth()) { dark = it == 1 }
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(top = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ColorPreview(config, Color(if (lightAuto) LightDefault else editableLight),
+            ColorPreview(config, DisplayProfiles.stored(config, slot), Color(if (lightAuto) LightDefault else editableLight),
                 Color(if (darkAuto) DarkDefault else editableDark))
             SwitchPreference(title = "跟随系统颜色", checked = auto, toggleOnRow = false) {
                 if (dark) darkAuto = it else lightAuto = it
@@ -197,7 +204,7 @@ private fun MonitorTextColorDialog(
 }
 
 @Composable
-private fun ColorEditor(
+internal fun ColorEditor(
     hex: String, value: Int, selectPreset: Boolean, outline: Color,
     customExpanded: Boolean, onToggleCustom: () -> Unit, onEdit: (String) -> Unit,
 ) {
@@ -251,14 +258,20 @@ private fun ColorEditor(
 }
 
 @Composable
-private fun ColorPreview(config: Monitor.Configuration, light: Color, dark: Color) {
+private fun ColorPreview(config: Monitor.Configuration, profile: Monitor.DisplayProfile, light: Color, dark: Color) {
     val item = config.itemsList.firstOrNull { it.id == "cpu" }
+    val layout = profile.itemsList.firstOrNull { it.id == "cpu" } ?: Monitor.ItemLayout.getDefaultInstance()
+    val icon = item?.takeIf { DisplayProfiles.showsIconLabel(it, layout) }?.labelIcon
+    val custom = remember(icon) { icon?.let(MetricLabelIcons::custom) }
+    val iconImage = remember(icon) {
+        icon?.let { (custom ?: MetricLabelIcons.builtin("cpu")).asImageBitmap() }
+    }
     val configuration = LocalConfiguration.current
     val monitorDensity = Density(configuration.densityDpi.toFloat() / DisplayMetrics.DENSITY_DEFAULT, configuration.fontScale)
     val labelSize = item?.labelSp ?: 7f
     val valueSize = item?.valueSp ?: 7f
     val preview = buildAnnotatedString {
-        item?.let(DisplayProfiles::labelText)?.let { label ->
+        item?.let { DisplayProfiles.labelText(it, layout) }?.let { label ->
             withStyle(SpanStyle(fontSize = labelSize.sp)) { append(label) }
         }
         append("42%")
@@ -271,7 +284,14 @@ private fun ColorPreview(config: Monitor.Configuration, light: Color, dark: Colo
             Box(Modifier.weight(1f).background(background).padding(horizontal = 6.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center) {
                 CompositionLocalProvider(LocalDensity provides monitorDensity) {
-                    BasicText(preview, style = style.copy(color = tint), maxLines = 1, softWrap = false)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                        if (iconImage != null && icon != null) {
+                            val size = icon.sizeDp.takeUnless { it == 0 } ?: MetricLabelIcons.DEFAULT_SIZE_DP
+                            Image(iconImage, null, Modifier.size(size.dp),
+                                colorFilter = if (custom == null) ColorFilter.tint(tint) else null)
+                        }
+                        BasicText(preview, style = style.copy(color = tint), maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
@@ -333,11 +353,11 @@ private fun Modifier.trackColorDrag(insetDp: Int, onChange: (Float, Float) -> Un
 
 private fun toHsv(color: Int) = FloatArray(3).apply { AndroidColor.colorToHSV(color, this) }
 
-private fun formatColor(color: Int) = if (AndroidColor.alpha(color) == 255) {
+internal fun formatColor(color: Int) = if (AndroidColor.alpha(color) == 255) {
     "#%06X".format(color and 0xFFFFFF)
 } else "#%08X".format(color)
 
-private fun parseColor(value: String): Int? {
+internal fun parseColor(value: String): Int? {
     val hex = value.trim().removePrefix("#")
     if (hex.length != 6 && hex.length != 8) return null
     if (hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return null

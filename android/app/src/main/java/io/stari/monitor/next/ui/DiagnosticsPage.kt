@@ -46,7 +46,6 @@ import io.stari.monitor.next.diagnostics.RecordingSettings
 import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
 import io.stari.monitor.next.diagnostics.displayContext
 import io.stari.monitor.next.diagnostics.displayModeName
-import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.diagnostics.metricNames
 import io.stari.monitor.next.protocol.Monitor
 import java.time.Instant
@@ -98,7 +97,6 @@ internal fun DiagnosticsPage(
     onExport: () -> Unit,
     onShare: () -> Unit,
     onOpenFeedback: () -> Unit,
-    onReload: () -> Unit,
     onRestartSystemUi: () -> Unit,
     onUseAutomaticFps: () -> Unit,
     onRefresh: () -> Unit,
@@ -106,9 +104,14 @@ internal fun DiagnosticsPage(
 ) {
     val backend = snapshot.backend
     val connection = snapshot.connection
-    val backendReady = connection.connected && backend?.isReloadBackendReady() == true
-    val canReload = module.canReload && backendReady && !reloadNeedsRecovery && !reloading && !restarting
-    val moduleLabel = if (reloading) "正在重新加载" else module.label
+    val restartRequired = module.restartSuggested || reloadNeedsRecovery
+    val moduleLabel = when {
+        restarting -> "正在重启系统界面"
+        reloading -> "正在重新加载"
+        reloadNeedsRecovery -> "重新加载未完成，可重启系统界面"
+        module.canReload -> "${module.label} · 等待自动重载"
+        else -> module.label
+    }
     val recording = backend?.takeIf {
         connection.connected && it.fpsCaptureActive &&
             (it.fpsCaptureDeadlineBoottimeMs == 0L || it.fpsCaptureDeadlineBoottimeMs > snapshot.now)
@@ -155,8 +158,11 @@ internal fun DiagnosticsPage(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     TextButton("状态详情", { showStatus = true }, modifier = Modifier.weight(1f).fillMaxHeight())
-                    TextButton("重新加载", onClick = onReload,
-                        modifier = Modifier.weight(1f).fillMaxHeight(), enabled = canReload)
+                    if (restartRequired || restarting) {
+                        TextButton("重启 SystemUI", onClick = onRestartSystemUi,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            enabled = connection.connected && !reloading && !restarting)
+                    }
                 }
             }
         }
@@ -180,13 +186,7 @@ internal fun DiagnosticsPage(
             onRefresh = onRefresh, refreshEnabled = !reloading) {
             if (!connection.connected) {
                 ConnectionActionButton("重试连接", onClick = onRetry,
-                    connecting = connection.connecting, enabled = !reloading)
-            }
-            if (module.restartSuggested || reloadNeedsRecovery || restarting) {
-                TextButton(if (restarting) "正在重启…" else "重启 SystemUI", onClick = {
-                    showStatus = false
-                    onRestartSystemUi()
-                }, enabled = connection.connected && !reloading && !restarting)
+                    connecting = connection.connecting)
             }
         }
     }

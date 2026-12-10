@@ -181,8 +181,14 @@ impl Collector {
         };
         s.value = raw / scale;
         match status.as_ref().map(|(value, _)| value.as_str()) {
-            Some("Charging") => s.value = s.value.abs(),
-            Some("Discharging") => s.value = -s.value.abs(),
+            Some("Charging") => {
+                s.value = s.value.abs();
+                s.battery_charging = Some(true);
+            }
+            Some("Discharging") => {
+                s.value = -s.value.abs();
+                s.battery_charging = Some(false);
+            }
             _ => {} // At full/idle preserve the signed kernel value.
         }
         s.detail = if let Some((status, source)) = status {

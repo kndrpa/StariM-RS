@@ -4,17 +4,23 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.PorterDuff
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.withSave
 import androidx.core.view.isEmpty
 import io.stari.monitor.next.layout.ClockPatterns
 import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.MetricLabelIcons
+import io.stari.monitor.next.layout.MonitorBackplates
+import io.stari.monitor.next.layout.ValueColors
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.ui.MetricFormat
 import io.stari.monitor.next.ui.MetricFormat.number
@@ -37,19 +43,28 @@ internal fun sameStripReading(item: Monitor.Item, previous: Monitor.Sample, curr
             previous.minimum.toBits() == current.minimum.toBits() &&
             previous.maximum.toBits() == current.maximum.toBits() && previous.valuesList == current.valuesList
         "network" -> previous.valuesList == current.valuesList
+        "battery_power" -> (item.unit.isNotEmpty() || previous.unit == current.unit) &&
+            previous.hasBatteryCharging() == current.hasBatteryCharging() &&
+            previous.batteryCharging == current.batteryCharging
         "fps" -> true
         else -> item.unit.isNotEmpty() || previous.unit == current.unit
     }
 }
 
 /** Renders the same fixed-width cells in SystemUI and in the app preview. */
-internal class MonitorStrip(context: Context) : LinearLayout(context) {
+internal class MonitorStrip(context: Context, private val freePositioned: Boolean = false) : LinearLayout(context) {
     private val cells = mutableMapOf<String, Cell>()
     private val drawingBounds = Rect()
+    private val backplateBounds = RectF()
+    private val freeBackplateBounds = RectF()
+    private val backplatePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var config: Monitor.Configuration? = null
     private var profile = Monitor.DisplayProfile.getDefaultInstance()
+    private var backplate = MonitorBackplates.defaults
+    private var backplateTextColor: Int? = null
     private var color = -1
-    private var shadowText = false
+    private var shadowStrength = 0
+    private var darkTheme = false
     private var clockSecond = Long.MIN_VALUE
     private var clockLocale: Locale? = null
     private var clockZone: TimeZone? = null
@@ -86,6 +101,12 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     }
 
     fun configure(value: Monitor.Configuration, next: Monitor.DisplayProfile) {
+        val nextBackplate = if (freePositioned) MonitorBackplates.defaults else MonitorBackplates.of(next)
+        val previousBackplateTextColor = backplateTextColor
+        if (backplate != nextBackplate) {
+            backplate = nextBackplate
+            backplateTextColor = nextBackplate.takeIf { it.enabled }?.let(MonitorBackplates::textColor)
+        }
         val fontScale = resources.configuration.fontScale
         val previous = config
         val reuse = appliedDensity == density && appliedFontScale == fontScale && previous != null &&
@@ -95,7 +116,10 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             requestLayout()
             scheduleShift()
         }
-        if (reuse) return
+        if (reuse) {
+            if (backplateTextColor != previousBackplateTextColor) applyTint()
+            return
+        }
 
         appliedDensity = density
         appliedFontScale = fontScale
@@ -106,6 +130,16 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         cells.clear()
 
         val items = value.itemsList.associateBy { it.id }
+        if (freePositioned) {
+            for (layout in DisplayProfiles.freeItems(value, next)) {
+                val item = items.getValue(layout.id)
+                val cell = Cell(item, layout, value)
+                addView(cell.group, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                cells[item.id] = cell
+            }
+            applyTint()
+            return
+        }
         val rows = DisplayProfiles.displayRows(value, next)
         for ((index, layouts) in rows.withIndex()) {
             val style = DisplayProfiles.rowStyle(next, index)
@@ -114,6 +148,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             row.offsetX = rowOffset(style)
             addView(row, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = if (index == 0) 0 else space(next.rowSpacingDp)
+                gravity = rowGravity(style)
             })
             for (layout in layouts) {
                 val item = items.getValue(layout.id)
@@ -141,34 +176,80 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             val before = profile.getItems(index)
             val after = next.getItems(index)
             if (before.id != after.id || before.enabled != after.enabled || before.order != after.order ||
+                before.freePositioned != after.freePositioned ||
                 before.showBar != after.showBar || before.showUsage != after.showUsage ||
                 before.showFrequency != after.showFrequency || before.showFrequencyUnit != after.showFrequencyUnit ||
-                before.cpuFrequencyMode != after.cpuFrequencyMode
+                before.cpuFrequencyMode != after.cpuFrequencyMode ||
+                before.hideFrequencyParentheses != after.hideFrequencyParentheses ||
+                before.hasShowTextLabel() != after.hasShowTextLabel() || before.showTextLabel != after.showTextLabel ||
+                before.hasShowIconLabel() != after.hasShowIconLabel() || before.showIconLabel != after.showIconLabel
             ) return false
+        }
+        if (freePositioned) {
+            profile = next
+            var heightChanged = false
+            for (item in next.itemsList) {
+                val cell = cells[item.id] ?: continue
+                if (cell.position(item)) heightChanged = true
+            }
+            if (heightChanged) requestLayout()
+            invalidate()
+            return true
         }
         for (index in 0 until childCount) {
             if (DisplayProfiles.rowLimit(profile, index) != DisplayProfiles.rowLimit(next, index)) return false
         }
         val safeAreaChanged = profile.safeLeftDp != next.safeLeftDp || profile.safeRightDp != next.safeRightDp
+        val backplateChanged = profile.backplate != next.backplate || profile.hasBackplate() != next.hasBackplate()
+        val verticalOffsetsChanged = backplate.enabled &&
+            profile.itemsList.zip(next.itemsList).any { (before, after) -> before.offsetYDp != after.offsetYDp }
         profile = next
-        if (safeAreaChanged) requestLayout()
+        if (safeAreaChanged || backplateChanged || verticalOffsetsChanged) requestLayout()
         for (index in 0 until childCount) {
             val row = getChildAt(index) as StripRow
             val style = DisplayProfiles.rowStyle(next, index)
             row.offsetX = rowOffset(style)
+            val params = row.layoutParams as LayoutParams
+            val gravity = rowGravity(style)
+            if (params.gravity != gravity) {
+                params.gravity = gravity
+                row.layoutParams = params
+            }
             val verticalPadding = space(1f)
             if (row.paddingTop != verticalPadding) row.setPadding(0, verticalPadding, 0, verticalPadding)
             if (index > 0) setMargins(row, top = space(next.rowSpacingDp))
             for (child in 1 until row.childCount) setMargins(row.getChildAt(child), left = itemSpacing(style))
         }
         for (item in next.itemsList) cells[item.id]?.position(item)
+        updateBackplateBounds()
+        invalidate()
         return true
     }
 
     private fun rowOffset(style: Monitor.Row) =
         dp(profile.offsetXDp) + dp(style.offsetXDp)
 
+    private fun rowGravity(style: Monitor.Row) = when (style.alignment) {
+        1 -> Gravity.LEFT
+        2 -> Gravity.RIGHT
+        else -> Gravity.CENTER_HORIZONTAL
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (freePositioned) {
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            val childWidth = MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST)
+            val childHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            shiftMargin = if (config?.burnInShift == true) SHIFT_LIMIT_PX else 0
+            shiftPx = shiftPx.coerceIn(-shiftMargin, shiftMargin)
+            var bottom = 0
+            for (cell in cells.values) {
+                cell.group.measure(childWidth, childHeight)
+                bottom = maxOf(bottom, cell.freeBottom())
+            }
+            setMeasuredDimension(width, resolveSize(bottom, heightMeasureSpec))
+            return
+        }
         val width = MeasureSpec.getSize(widthMeasureSpec).takeUnless { MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED }
         safeInsets = StripMeasure.insets(width, dp(profile.safeLeftDp), dp(profile.safeRightDp))
         val safeWidth = width?.minus(safeInsets.left + safeInsets.right)
@@ -177,13 +258,52 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             safeWidth?.let { ((it - 1) / 2).coerceIn(0, SHIFT_LIMIT_PX) } ?: SHIFT_LIMIT_PX
         } else 0
         shiftPx = shiftPx.coerceIn(-shiftMargin, shiftMargin)
-        val left = safeInsets.left + shiftMargin
-        val right = safeInsets.right + shiftMargin
-        if (paddingLeft != left || paddingRight != right) setPadding(left, 0, right, 0)
+        val plate = backplate
+        val horizontal = if (plate.enabled) dp(plate.horizontalPaddingDp) else 0
+        val vertical = if (plate.enabled) dp(plate.verticalPaddingDp) else 0
+        val left = safeInsets.left + shiftMargin + horizontal
+        val right = safeInsets.right + shiftMargin + horizontal
+        if (paddingLeft != left || paddingRight != right || paddingTop != vertical || paddingBottom != vertical) {
+            setPadding(left, vertical, right, vertical)
+        }
+        gravity = Gravity.CENTER
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        if (plate.enabled && childCount > 0) {
+            var cursor = 0f
+            var contentTop = Float.POSITIVE_INFINITY
+            var contentBottom = Float.NEGATIVE_INFINITY
+            for (index in 0 until childCount) {
+                val row = getChildAt(index) as StripRow
+                val params = row.layoutParams as LayoutParams
+                cursor += params.topMargin
+                for (itemIndex in 0 until row.childCount) {
+                    val item = row.getChildAt(itemIndex)
+                    val top = cursor + (row.measuredHeight - item.measuredHeight) / 2f + item.translationY
+                    contentTop = minOf(contentTop, top)
+                    contentBottom = maxOf(contentBottom, top + item.measuredHeight)
+                }
+                cursor += row.measuredHeight + params.bottomMargin
+            }
+            val center = (contentTop + contentBottom) / 2
+            val halfHeight = if (MonitorBackplates.autoSize(plate)) 0f else dp(plate.heightDp) / 2f
+            val top = ceil(maxOf(vertical.toFloat(), vertical - contentTop, halfHeight - center)).toInt()
+            val bottom = ceil(maxOf(vertical.toFloat(), contentBottom - cursor + vertical, halfHeight + center - cursor)).toInt()
+            if (top != vertical || bottom != vertical) {
+                setPadding(left, top, right, bottom)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        if (freePositioned) {
+            for (cell in cells.values) {
+                val group = cell.group
+                val center = (width - group.measuredWidth) / 2
+                group.layout(center, 0, center + group.measuredWidth, group.measuredHeight)
+            }
+            return
+        }
         super.onLayout(changed, left, top, right, bottom)
         positionRows()
     }
@@ -221,27 +341,77 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     }
 
     private fun positionRows() {
+        if (freePositioned) {
+            for (cell in cells.values) cell.applyFreeShift()
+            invalidate()
+            return
+        }
         for (index in 0 until childCount) {
             val row = getChildAt(index) as StripRow
             val left = (paddingLeft - row.left).takeIf { paddingLeft > 0 }
             val right = (width - paddingRight - row.right).takeIf { paddingRight > 0 }
             row.translationX = (StripMeasure.rowOffset(row.offsetX, left, right) + shiftPx).toFloat()
         }
+        updateBackplateBounds()
+        invalidate()
+    }
+
+    private fun updateBackplateBounds() {
+        backplateBounds.setEmpty()
+        val plate = backplate
+        if (!plate.enabled) return
+        for (index in 0 until childCount) {
+            val row = getChildAt(index) as StripRow
+            for (itemIndex in 0 until row.childCount) {
+                val item = row.getChildAt(itemIndex)
+                val left = row.x + item.x * row.scaleX
+                val top = row.y + item.y
+                if (item.width > 0 && item.height > 0) {
+                    backplateBounds.union(left, top, left + item.width * row.scaleX, top + item.height)
+                }
+            }
+        }
+        if (backplateBounds.isEmpty) return
+        sizeBackplate(backplateBounds, plate)
+    }
+
+    private fun backplateHeight(plate: Monitor.MonitorBackplate, contentHeight: Float): Float =
+        if (!MonitorBackplates.autoSize(plate) && plate.heightDp > 0) dp(plate.heightDp).toFloat()
+        else contentHeight + dp(plate.verticalPaddingDp) * 2
+
+    private fun sizeBackplate(bounds: RectF, plate: Monitor.MonitorBackplate) {
+        val centerX = bounds.centerX()
+        val centerY = bounds.centerY()
+        val autoSize = MonitorBackplates.autoSize(plate)
+        val width = if (!autoSize && plate.widthDp > 0) dp(plate.widthDp).toFloat()
+            else bounds.width() + dp(plate.horizontalPaddingDp) * 2
+        val height = backplateHeight(plate, bounds.height())
+        bounds.set(centerX - width / 2, centerY - height / 2, centerX + width / 2, centerY + height / 2)
+    }
+
+    private fun drawBackplate(canvas: Canvas, bounds: RectF, plate: Monitor.MonitorBackplate) {
+        backplatePaint.color = plate.color
+        val radius = dp(plate.cornerRadiusDp).toFloat()
+        canvas.drawRoundRect(bounds, radius, radius, backplatePaint)
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        if (safeInsets.left == 0 && safeInsets.right == 0) {
-            super.dispatchDraw(canvas)
-            return
-        }
         canvas.withSave {
             if (getClipBounds(drawingBounds)) {
                 if (safeInsets.left > 0) drawingBounds.left = maxOf(drawingBounds.left, safeInsets.left)
                 if (safeInsets.right > 0) drawingBounds.right = minOf(drawingBounds.right, width - safeInsets.right)
                 clipRect(drawingBounds)
             }
+            if (!backplateBounds.isEmpty) {
+                drawBackplate(this, backplateBounds, backplate)
+            }
             super.dispatchDraw(this)
         }
+    }
+
+    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+        if (child is FreeItemGroup && child.visibility == VISIBLE) child.cell.drawFreeBackplate(canvas)
+        return super.drawChild(canvas, child, drawingTime)
     }
 
     private fun itemSpacing(row: Monitor.Row): Int = space(row.itemSpacingDp)
@@ -253,24 +423,37 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         view.layoutParams = params
     }
 
-    fun tint(value: Int, shadowText: Boolean = false) {
-        if (color == value && this.shadowText == shadowText) return
+    fun tint(value: Int, darkTheme: Boolean) {
+        val strength = if (config?.let { DisplayProfiles.textShadow(it, profile) } == true) {
+            DisplayProfiles.textShadowStrength(profile)
+        } else 0
+        if (color == value && shadowStrength == strength && this.darkTheme == darkTheme) return
         color = value
-        this.shadowText = shadowText
+        shadowStrength = strength
+        this.darkTheme = darkTheme
         applyTint()
     }
 
     private fun applyTint() {
-        val textAlpha = Color.alpha(color)
-        val shadow = if (!shadowText || textAlpha == 0) Color.TRANSPARENT
-            else if (Color.luminance(color) >= 0.5f) Color.argb(textAlpha * 217 / 255, 0, 0, 0)
-            else Color.argb(textAlpha * 191 / 255, 255, 255, 255)
-        val radius = if (shadow == Color.TRANSPARENT) 0f else density
-        for (cell in cells.values) cell.tint(radius, shadow)
+        for (cell in cells.values) cell.tint()
     }
 
-    private fun TextView.tintText(radius: Float, shadow: Int) {
-        setTextColor(color)
+    private fun TextView.tintText(next: Int) {
+        if (currentTextColor != next) setTextColor(next)
+        val textAlpha = Color.alpha(next)
+        if (shadowStrength == 0 || textAlpha == 0) {
+            if (shadowRadius != 0f) setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            return
+        }
+        val lightText = Color.luminance(next) >= 0.5f
+        val defaultOpacity = if (lightText) 217 else 191
+        val baseStrength = shadowStrength.coerceAtMost(100)
+        // Above 100%, increase both opacity and spread within a single shadow layer.
+        val extra = (shadowStrength - baseStrength) / (DisplayProfiles.MAX_TEXT_SHADOW_STRENGTH - 100f)
+        val opacity = defaultOpacity * (baseStrength / 100f) + (255 - defaultOpacity) * extra
+        val alpha = (textAlpha * opacity / 255f).toInt()
+        val shadow = (if (lightText) 0 else 0x00FFFFFF) or (alpha shl 24)
+        val radius = if (alpha == 0) 0f else density * (1f + extra)
         if (radius != shadowRadius || shadow != shadowColor) setShadowLayer(radius, 0f, 0f, shadow)
     }
 
@@ -349,6 +532,8 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
     private fun dp(value: Int) = dp(value.toFloat())
     private fun dp(value: Float) = (value * density).roundToInt()
 
+    private inner class FreeItemGroup(val cell: Cell) : LinearLayout(context)
+
     private inner class Cell(
         val item: Monitor.Item,
         initialLayout: Monitor.ItemLayout,
@@ -360,21 +545,43 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         private var renderedAt = 0L
         private val cpu = item.id == "cpu"
         private val processor = cpu || item.id == "gpu"
-        private val label = DisplayProfiles.labelText(item)?.let { caption ->
-            text(item.labelSp, config.bold).apply { text = caption }
+        private val bold = when (item.textWeight) {
+            1 -> false
+            2 -> true
+            else -> config.bold
         }
-        private val value = if (processor) null else text(item.valueSp, config.bold, valueProbe(item, config))
+        private var appliedValueColor: Int? = null
+        private var freeX = 0
+        private var freeY = 0
+        private var freeBackplate = MonitorBackplates.defaults
+        private var freeBackplateTextColor: Int? = null
+        private val baseColor get() = freeBackplateTextColor ?: backplateTextColor ?: color
+        private val showsIcon = DisplayProfiles.showsIconLabel(item, initialLayout)
+        private val customLabel = if (showsIcon) MetricLabelIcons.custom(item.labelIcon) else null
+        private val labelIcon = if (showsIcon) ImageView(context).apply {
+            setImageBitmap(customLabel ?: MetricLabelIcons.builtin(item.id))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        } else null
+        private val label = DisplayProfiles.labelText(item, initialLayout)?.let { caption ->
+            text(item.labelSp, bold).apply { text = caption }
+        }
+        private val value = if (processor) null else text(item.valueSp, bold, valueProbe(item, config))
         private val usage = if (processor && initialLayout.showUsage) {
-            text(item.valueSp, config.bold, numberProbe(99, item.decimals) + MetricFormat.suffix(item))
+            text(item.valueSp, bold, numberProbe(99, item.decimals) + MetricFormat.suffix(item))
                 .apply { gravity = Gravity.CENTER }
         } else null
-        private val frequency = if (processor && initialLayout.showFrequency) FrequencyText(item, initialLayout, config.bold, cpu) else null
+        private val frequency = if (processor && initialLayout.showFrequency) FrequencyText(item, initialLayout, bold, cpu) else null
         private val bars = if (processor && initialLayout.showBar) {
             Bars(context, if (cpu) config.cpuBarColored else config.gpuBarColored)
         } else null
-        val group = LinearLayout(context).apply {
+        val group = (if (freePositioned) FreeItemGroup(this) else LinearLayout(context)).apply {
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
+            labelIcon?.let {
+                val size = item.labelIcon.sizeDp.takeIf { it != 0 } ?: MetricLabelIcons.DEFAULT_SIZE_DP
+                val pixels = dp(size * scale(profile.graphicsScalePercent)).coerceAtLeast(1)
+                addView(it, LayoutParams(pixels, pixels).apply { rightMargin = space(1f) })
+            }
             label?.let {
                 addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { rightMargin = space(1f) })
             }
@@ -393,25 +600,78 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             position(initialLayout)
         }
 
-        fun position(next: Monitor.ItemLayout) {
-            group.translationX = dp(next.offsetXDp).toFloat()
-            group.translationY = dp(next.offsetYDp).toFloat()
+        fun position(next: Monitor.ItemLayout): Boolean {
+            var heightChanged = false
+            if (freePositioned) {
+                val oldY = freeY
+                val oldBottom = freeBottom()
+                val plate = MonitorBackplates.of(next)
+                if (plate != freeBackplate) {
+                    freeBackplate = plate
+                    val textColor = plate.takeIf { it.enabled }?.let(MonitorBackplates::textColor)
+                    if (freeBackplateTextColor != textColor) {
+                        freeBackplateTextColor = textColor
+                        tint()
+                    }
+                }
+                freeX = dp(next.freeXDp)
+                freeY = dp(next.freeYDp)
+                applyFreeShift()
+                group.translationY = freeY.toFloat()
+                heightChanged = oldY != freeY || oldBottom != freeBottom()
+            } else {
+                group.translationX = dp(next.offsetXDp).toFloat()
+                group.translationY = dp(next.offsetYDp).toFloat()
+            }
             val gap = when {
                 usage != null -> next.barUsageGapDp
                 frequency != null -> next.barUsageGapDp + next.usageFrequencyGapDp
                 else -> 0f
             }
             label?.let { setMargins(it, right = space(1f)) }
+            labelIcon?.let { setMargins(it, right = space(1f)) }
             bars?.let { setMargins(it, left = space(2f), right = space(gap)) }
             if (frequency != null && usage != null) setMargins(frequency.view, left = space(next.usageFrequencyGapDp))
+            return heightChanged
         }
 
-        fun tint(radius: Float, shadow: Int) {
-            label?.tintText(radius, shadow)
-            value?.tintText(radius, shadow)
-            usage?.tintText(radius, shadow)
-            frequency?.tint(radius, shadow)
-            bars?.tint(color)
+        fun applyFreeShift() {
+            group.translationX = (freeX + shiftPx).toFloat()
+        }
+
+        fun freeBottom(): Int {
+            val contentHeight = group.measuredHeight
+            val height = if (freeBackplate.enabled) {
+                maxOf(contentHeight, ceil((contentHeight + backplateHeight(freeBackplate, contentHeight.toFloat())) / 2).toInt())
+            } else contentHeight
+            return freeY + height + dp(1)
+        }
+
+        fun drawFreeBackplate(canvas: Canvas) {
+            if (!freeBackplate.enabled || group.width == 0 || group.height == 0) return
+            freeBackplateBounds.set(group.x, group.y, group.x + group.width, group.y + group.height)
+            sizeBackplate(freeBackplateBounds, freeBackplate)
+            drawBackplate(canvas, freeBackplateBounds, freeBackplate)
+        }
+
+        fun tint() {
+            updateValueTint(force = true)
+            frequency?.view?.tintText(baseColor)
+            bars?.tint(baseColor)
+        }
+
+        private fun updateValueTint(force: Boolean = false) {
+            val current = sample.takeIf { quality == Monitor.Quality.VALID && !faded }
+            val baseColor = baseColor
+            val next = ValueColors.tint(item, current, darkTheme) ?: baseColor
+            if (!force && next == appliedValueColor) return
+            appliedValueColor = next
+            label?.tintText(if (item.colorLabel) next else baseColor)
+            if (customLabel == null) {
+                labelIcon?.setColorFilter(if (item.colorLabel) next else baseColor, PorterDuff.Mode.SRC_IN)
+            }
+            value?.tintText(next)
+            usage?.tintText(next)
         }
 
         fun render(reading: Monitor.Sample?, connected: Boolean, now: Long) {
@@ -425,12 +685,14 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             sample = reading
             renderedAt = now
             if (sameState && previous != null && reading != null && sameStripReading(item, previous, reading)) return
+            if (item.valueColorsEnabled) updateValueTint()
             if (reading == null || (reported != Monitor.Quality.VALID && reported != Monitor.Quality.STALE)) {
                 val placeholder = if (reported == Monitor.Quality.WARMING_UP) "…" else "--"
                 value?.let { show(it, placeholder, .55f) }
                 usage?.let { show(it, placeholder, .55f) }
                 frequency?.update(null, placeholder, .55f)
                 label?.alpha = .55f
+                labelIcon?.alpha = .55f
                 bars?.update(emptyList())
                 return
             }
@@ -440,6 +702,7 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
             usage?.let { show(it, MetricFormat.usage(item, reading, "--"), alpha) }
             frequency?.update(reading, "--", alpha)
             label?.alpha = alpha
+            labelIcon?.alpha = alpha
             bars?.let {
                 it.alpha = alpha
                 val readings = when {
@@ -463,57 +726,56 @@ internal class MonitorStrip(context: Context) : LinearLayout(context) {
         fun showClock(clock: String) {
             value?.let { show(it, clock, 1f) }
             label?.alpha = 1f
+            labelIcon?.alpha = 1f
         }
     }
 
     private inner class FrequencyText(
         private val item: Monitor.Item,
-        layout: Monitor.ItemLayout,
+        private val layout: Monitor.ItemLayout,
         bold: Boolean,
         cpu: Boolean,
     ) {
-        private val symbols = mutableListOf<TextView>()
-        private val probe = numberProbe(if (cpu) 9999 else 999, item.decimals)
-        private val first = text(item.valueSp, bold, probe)
         private val mode = if (cpu) layout.cpuFrequencyMode else 1
-        private val last = if (mode == 0) text(item.valueSp, bold, probe) else null
-        val view = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(symbol("(", bold))
-            first.gravity = Gravity.CENTER
-            addView(first)
-            if (last != null) {
-                addView(symbol("-", bold))
-                last.gravity = Gravity.CENTER
-                addView(last)
+        private val ghzDecimals = item.decimals.coerceAtLeast(1)
+        private val separator = if (item.frequencyUseTilde) "~" else "-"
+        val view = text(item.valueSp, bold).apply {
+            val mhz = fit(numberProbe(if (cpu) 9999 else 999, item.decimals), "MHz")
+            val ghz = fit(numberProbe(9, ghzDecimals), "GHz")
+            val probeWidth = when (item.frequencyUnit) {
+                1 -> paint.measureText(ghz)
+                2 -> maxOf(paint.measureText(mhz), paint.measureText(ghz))
+                else -> paint.measureText(mhz)
             }
-            addView(symbol(frequencyUnit(layout) + ")", bold))
+            width = ceil(probeWidth).toInt()
         }
 
-        private fun frequencyUnit(layout: Monitor.ItemLayout): String =
-            if (layout.showFrequencyUnit) MetricFormat.frequencySuffix(item) else ""
+        private fun fit(probe: String, unit: String): String =
+            decorate(if (mode == 0) probe + separator + probe else probe, unit)
 
-        private fun symbol(value: String, bold: Boolean) = text(item.valueSp, bold).apply {
-            text = value
-            symbols.add(this)
-        }
-
-        fun tint(radius: Float, shadow: Int) {
-            first.tintText(radius, shadow)
-            last?.tintText(radius, shadow)
-            for (symbol in symbols) symbol.tintText(radius, shadow)
+        private fun decorate(digits: String, unit: String): String {
+            val suffix = if (layout.showFrequencyUnit) MetricFormat.frequencySuffix(item, unit) else ""
+            val content = digits + suffix
+            return if (layout.hideFrequencyParentheses) content else "($content)"
         }
 
         fun update(sample: Monitor.Sample?, placeholder: String, alpha: Float) {
             val reading = sample?.takeIf(MetricFormat::hasFrequency)
-            val firstValue = reading?.let { number(if (mode == 1) it.maximum else it.minimum, item.decimals) }
-                ?: placeholder
-            show(first, firstValue, alpha)
-            last?.let { show(it, reading?.let { rate -> number(rate.maximum, item.decimals) }.orEmpty(), alpha) }
-            for (symbol in symbols) {
-                symbol.visibility = if (reading == null) INVISIBLE else VISIBLE
-                symbol.alpha = alpha
+            if (reading == null) {
+                show(view, placeholder, alpha)
+                return
             }
+            val first = if (mode == 1) reading.maximum else reading.minimum
+            val gigahertz = item.frequencyUnit == 1 ||
+                (item.frequencyUnit == 2 && (if (mode == 0) reading.maximum else first) >= 1000)
+            val divisor = if (gigahertz) 1000.0 else 1.0
+            val unit = if (gigahertz) "GHz" else "MHz"
+            val decimals = if (gigahertz) ghzDecimals else item.decimals
+            val value = number(first / divisor, decimals)
+            val digits = if (mode == 0 && first != reading.maximum) {
+                value + separator + number(reading.maximum / divisor, decimals)
+            } else value
+            show(view, decorate(digits, unit), alpha)
         }
     }
 

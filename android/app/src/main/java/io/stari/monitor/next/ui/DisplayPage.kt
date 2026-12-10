@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,6 +54,8 @@ import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import io.stari.monitor.next.layout.ClockPatterns
 import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.MonitorBackplates
+import io.stari.monitor.next.layout.DisplaySlot
 import io.stari.monitor.next.protocol.Monitor
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.IconButton as MiuixIconButton
@@ -61,15 +64,23 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 internal fun DisplayPage(
     config: Monitor.Configuration, connected: Boolean, model: MonitorViewModel,
-    onReorder: (Boolean, List<String>, () -> Unit) -> Unit = model::reorderProfile
 ) {
     val actualLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var landscape by rememberSaveable(actualLandscape) { mutableStateOf(actualLandscape) }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     var section by rememberSaveable { mutableStateOf<String?>(null) }
-    val profile = DisplayProfiles.stored(config, landscape)
+    var savedSceneIndex by rememberSaveable { mutableStateOf(0) }
+    var layoutActions by rememberSaveable { mutableStateOf<String?>(null) }
+    val scenes = DisplaySlot.editableScenes
+    val sceneIndex = savedSceneIndex.takeIf { it in scenes.indices } ?: 0
+    val slot = DisplaySlot(landscape, scenes[sceneIndex])
+    val panel = DisplayProfiles.panel(config, slot)
+    val canEdit = DisplayProfiles.isEditable(config, slot)
+    val profile = DisplayProfiles.stored(config, slot)
+    LaunchedEffect(slot) { model.setEditedDisplaySlot(slot) }
     val sorted = remember(profile.itemsList) { profile.itemsList.sortedBy { it.order } }
     val savedOrder by rememberUpdatedState(remember(sorted) { sorted.map { it.id } })
+    val fixedIds by rememberUpdatedState(remember(sorted) { sorted.filter { it.freePositioned }.mapTo(hashSetOf()) { it.id } })
     val layouts = remember(sorted) { sorted.associateBy { it.id } }
     val list = rememberLazyListState()
     val density = LocalDensity.current
@@ -77,10 +88,10 @@ internal fun DisplayPage(
     val shape = if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.shapes.large else RoundedCornerShape(16.dp)
     val haptic = LocalHapticFeedback.current
     val lockPageSwipe = LocalPageSwipeLock.current
-    val reorder = remember(list, landscape, edge) { MetricReorder(list, edge) }
+    val reorder = remember(list, slot, edge) { MetricReorder(list, edge) }
     val dragging = reorder.draggedId
     val saveOrder by rememberUpdatedState<(List<String>, () -> Unit) -> Unit> { ids, settled ->
-        onReorder(landscape, ids, settled)
+        model.reorderProfile(slot, ids, settled)
     }
     LaunchedEffect(reorder, connected, dragging) {
         if (!connected) reorder.cancel()
@@ -93,152 +104,192 @@ internal fun DisplayPage(
         }.coerceAtLeast(1)
     }
 
-    Column(Modifier.padding(LocalAppPagePadding.current)) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            ModeSelector(listOf("横屏", "竖屏"), if (landscape) 0 else 1, Modifier.weight(1f)) {
-                val nextLandscape = it == 0
-                if (landscape == nextLandscape) return@ModeSelector
-                reorder.cancel()
-                model.cancelLayoutPreview()
-                landscape = nextLandscape
-                expanded = null
+    LayoutActions(layoutActions, config, slot, model) { layoutActions = it }
+    LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(LocalAppPagePadding.current).appPageScroll(),
+        contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = LocalAppBottomPadding.current + 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = appOverscrollEffect()) {
+        item("layout-controls") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ModeSelector(listOf("横屏", "竖屏"), if (landscape) 0 else 1, Modifier.weight(1f)) {
+                        val nextLandscape = it == 0
+                        if (landscape == nextLandscape) return@ModeSelector
+                        reorder.cancel()
+                        model.cancelLayoutPreview()
+                        landscape = nextLandscape
+                        expanded = null
+                    }
+                    TextButton(text = "布局操作", enabled = connected && reorder.order == null,
+                        onClick = { layoutActions = "actions" })
+                }
+                ModeSelector(listOf("普通", "通知中心"), sceneIndex, Modifier.fillMaxWidth()) { next ->
+                    if (sceneIndex == next) return@ModeSelector
+                    reorder.cancel()
+                    model.cancelLayoutPreview()
+                    savedSceneIndex = next
+                    expanded = null
+                    list.requestScrollToItem(0)
+                }
+                if (slot.isPanel) {
+                    PreferenceGroup {
+                        choice("面板显示", listOf("跟随普通布局", "独立设置", "隐藏监视条"), panel.modeValue, connected) {
+                            model.cancelLayoutPreview()
+                            model.changePanelMode(slot, Monitor.PanelMode.forNumber(it))
+                        }
+                    }
+                }
+                if (canEdit) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsGroupButton("布局设置", section == "layout", Modifier.weight(1f)) {
+                            section = if (section == "layout") null else "layout"
+                            list.requestScrollToItem(0)
+                        }
+                        SettingsGroupButton("显示样式", section == "style", Modifier.weight(1f)) {
+                            section = if (section == "style") null else "style"
+                            list.requestScrollToItem(0)
+                        }
+                    }
+                }
             }
-            TextButton(text = if (landscape) "复制竖屏布局" else "复制横屏布局", enabled = connected && reorder.order == null,
-                onClick = { model.copyProfile(landscape) })
         }
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SettingsGroupButton("布局设置", section == "layout", Modifier.weight(1f)) {
-                section = if (section == "layout") null else "layout"
-                list.requestScrollToItem(0)
+        if (!canEdit) return@LazyColumn
+        if (section == "layout") item("layout-settings") { Panel() {
+            var fineScale by rememberSaveable(landscape) { mutableStateOf(false) }
+            if (!slot.isPanel) Choice("全局显示位置", listOf("悬浮窗", "状态栏"), if (config.displayMode == "status_bar") 1 else 0, connected) {
+                model.change { setDisplayMode(if (it == 0) "overlay" else "status_bar") }
             }
-            SettingsGroupButton("显示样式", section == "style", Modifier.weight(1f)) {
-                section = if (section == "style") null else "style"
-                list.requestScrollToItem(0)
+            ProfileSlider(model, slot, "整体缩放", scalePercent(profile.scalePercent), connected, 50f, 200f, suffix = "%") {
+                setScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(if (fineScale) "收起细调" else "缩放细调", onClick = { fineScale = !fineScale })
+                TextButton("恢复整体缩放", enabled = connected && profile.scalePercent != 0, onClick = {
+                    model.finishProfileEdit(slot) { clearScalePercent() }
+                })
+            }
+            if (fineScale) {
+                ProfileSlider(model, slot, "文字缩放", scalePercent(profile.textScalePercent), connected, 50f, 200f, suffix = "%") {
+                    setTextScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                }
+                ProfileSlider(model, slot, "图形缩放", scalePercent(profile.graphicsScalePercent), connected, 50f, 200f, suffix = "%") {
+                    setGraphicsScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                }
+                ProfileSlider(model, slot, "间距缩放", scalePercent(profile.spacingScalePercent), connected, 50f, 200f, suffix = "%") {
+                    setSpacingScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                }
+                val scales = listOf(profile.textScalePercent, profile.graphicsScalePercent, profile.spacingScalePercent)
+                TextButton("重置细调", enabled = connected && scales.any { it != 0 && it != 100 }, onClick = {
+                    model.finishProfileEdit(slot) {
+                        clearTextScalePercent()
+                        clearGraphicsScalePercent()
+                        clearSpacingScalePercent()
+                    }
+                })
+            }
+            ProfileSlider(model, slot, "左侧安全区", profile.safeLeftDp.toFloat(), connected, 0f, 80f) {
+                setSafeLeftDp(it.roundToInt())
+            }
+            ProfileSlider(model, slot, "右侧安全区", profile.safeRightDp.toFloat(), connected, 0f, 80f) {
+                setSafeRightDp(it.roundToInt())
+            }
+            ProfileSlider(model, slot, "整体水平偏移（dp）", profile.offsetXDp.toFloat(), connected, -100f, 100f) {
+                setOffsetXDp(it.roundToInt())
+            }
+            ProfileSlider(model, slot, "整体垂直偏移（dp）", profile.offsetYDp.toFloat(), connected, -100f, 100f) {
+                setOffsetYDp(it.roundToInt())
+            }
+            ProfileSlider(model, slot, "行间距（dp）", profile.rowSpacingDp, connected, -20f, 40f, decimals = 1) {
+                setRowSpacingDp(it)
+            }
+        } }
+        if (section == "layout") {
+            item("row-heading") {
+                Text("分行布局", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+            }
+            items(rowCount, key = { "row-$it" }) { index ->
+                Panel("第 ${index + 1} 行") {
+                    val row = DisplayProfiles.rowStyle(profile, index)
+                    val limit = DisplayProfiles.rowLimit(profile, index)
+                    Choice("对齐方式", listOf("居中", "靠左", "靠右"), row.alignment, connected) {
+                        model.changeProfile(slot) { DisplayProfiles.editRow(this, index) { setAlignment(it) } }
+                    }
+                    ProfileSlider(model, slot, "最多显示项目数", limit.toFloat(), connected, 1f, profile.itemsCount.toFloat(), suffix = "项") {
+                        DisplayProfiles.editRow(this, index) { setItemsPerRow(it.roundToInt()) }
+                    }
+                    ProfileSlider(model, slot, "水平偏移（dp）", row.offsetXDp.toFloat(), connected, -100f, 100f) {
+                        DisplayProfiles.editRow(this, index) { setOffsetXDp(it.roundToInt()) }
+                    }
+                    ProfileSlider(model, slot, "行内项目间距", row.itemSpacingDp, connected, -20f, 40f, decimals = 1) {
+                        DisplayProfiles.editRow(this, index) { setItemSpacingDp(it) }
+                    }
+                }
             }
         }
-        LazyColumn(state = list, modifier = Modifier.weight(1f).appPageScroll(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = LocalAppBottomPadding.current + 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp), overscrollEffect = appOverscrollEffect()) {
-            if (section == "layout") item("layout-settings") { Panel() {
-                var fineScale by rememberSaveable(landscape) { mutableStateOf(false) }
-                Choice("显示位置", listOf("悬浮窗", "状态栏"), if (config.displayMode == "status_bar") 1 else 0, connected) {
-                    model.change { setDisplayMode(if (it == 0) "overlay" else "status_bar") }
-                }
-                ProfileSlider(model, landscape, "整体缩放", scalePercent(profile.scalePercent), connected, 50f, 200f, suffix = "%") {
-                    setScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(if (fineScale) "收起细调" else "缩放细调", onClick = { fineScale = !fineScale })
-                    TextButton("恢复整体缩放", enabled = connected && profile.scalePercent != 0, onClick = {
-                        model.finishProfileEdit(landscape) { clearScalePercent() }
-                    })
-                }
-                if (fineScale) {
-                    ProfileSlider(model, landscape, "文字缩放", scalePercent(profile.textScalePercent), connected, 50f, 200f, suffix = "%") {
-                        setTextScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+        if (section == "style") {
+            item("display-style") { Panel {
+                    DisplaySwitch(title = "竖屏显示", checked = config.showPortrait, enabled = connected,
+                        onCheckedChange = { model.change { setShowPortrait(it) } })
+                    DisplaySwitch(title = "横屏显示", checked = config.showLandscape, enabled = connected,
+                        onCheckedChange = { model.change { setShowLandscape(it) } })
+                    DisplaySwitch(title = "息屏显示", checked = config.showScreenOff, enabled = connected,
+                        onCheckedChange = { model.change { setShowScreenOff(it) } })
+                    MonitorTextColorPreference(config, slot, connected) { colors ->
+                        model.change { setTextColors(colors) }
                     }
-                    ProfileSlider(model, landscape, "图形缩放", scalePercent(profile.graphicsScalePercent), connected, 50f, 200f, suffix = "%") {
-                        setGraphicsScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
+                    DisplaySwitch(title = "文字阴影", checked = DisplayProfiles.textShadow(config, profile), enabled = connected) {
+                        model.changeProfile(slot) { setTextShadow(it) }
                     }
-                    ProfileSlider(model, landscape, "间距缩放", scalePercent(profile.spacingScalePercent), connected, 50f, 200f, suffix = "%") {
-                        setSpacingScalePercent(it.roundToInt().takeUnless { percent -> percent == 100 } ?: 0)
-                    }
-                    val scales = listOf(profile.textScalePercent, profile.graphicsScalePercent, profile.spacingScalePercent)
-                    TextButton("重置细调", enabled = connected && scales.any { it != 0 && it != 100 }, onClick = {
-                        model.finishProfileEdit(landscape) {
-                            clearTextScalePercent()
-                            clearGraphicsScalePercent()
-                            clearSpacingScalePercent()
+                    if (DisplayProfiles.textShadow(config, profile)) {
+                        ProfileSlider(model, slot, "阴影强度", DisplayProfiles.textShadowStrength(profile).toFloat(),
+                            connected, 0f, DisplayProfiles.MAX_TEXT_SHADOW_STRENGTH.toFloat(), suffix = "%", steps = 0) {
+                            setTextShadowStrength(it.roundToInt())
                         }
-                    })
-                }
-                ProfileSlider(model, landscape, "左侧安全区", profile.safeLeftDp.toFloat(), connected, 0f, 80f) {
-                    setSafeLeftDp(it.roundToInt())
-                }
-                ProfileSlider(model, landscape, "右侧安全区", profile.safeRightDp.toFloat(), connected, 0f, 80f) {
-                    setSafeRightDp(it.roundToInt())
-                }
-                ProfileSlider(model, landscape, "整体水平偏移（dp）", profile.offsetXDp.toFloat(), connected, -100f, 100f) {
-                    setOffsetXDp(it.roundToInt())
-                }
-                ProfileSlider(model, landscape, "整体垂直偏移（dp）", profile.offsetYDp.toFloat(), connected, -100f, 100f) {
-                    setOffsetYDp(it.roundToInt())
-                }
-                ProfileSlider(model, landscape, "行间距（dp）", profile.rowSpacingDp, connected, -20f, 40f, decimals = 1) {
-                    setRowSpacingDp(it)
-                }
-                TextButton(text = if (landscape) "重置横屏布局" else "重置竖屏布局", enabled = connected,
-                    onClick = { model.resetProfile(landscape) })
+                    }
+                    DisplaySwitch(title = "粗体文字", checked = config.bold, enabled = connected,
+                        onCheckedChange = { model.change { setBold(it) } })
             } }
-            if (section == "layout") {
-                item("row-heading") {
-                    Text("分行布局", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
-                }
-                items(rowCount, key = { "row-$it" }) { index ->
-                    Panel("第 ${index + 1} 行") {
-                        val row = DisplayProfiles.rowStyle(profile, index)
-                        val limit = DisplayProfiles.rowLimit(profile, index)
-                        ProfileSlider(model, landscape, "最多显示项目数", limit.toFloat(), connected, 1f, profile.itemsCount.toFloat(), suffix = "项") {
-                            DisplayProfiles.editRow(this, index) { setItemsPerRow(it.roundToInt()) }
-                        }
-                        ProfileSlider(model, landscape, "水平偏移（dp）", row.offsetXDp.toFloat(), connected, -100f, 100f) {
-                            DisplayProfiles.editRow(this, index) { setOffsetXDp(it.roundToInt()) }
-                        }
-                        ProfileSlider(model, landscape, "行内项目间距", row.itemSpacingDp, connected, -20f, 40f, decimals = 1) {
-                            DisplayProfiles.editRow(this, index) { setItemSpacingDp(it) }
-                        }
-                    }
-                }
+            item("monitor-backplate") {
+                Panel("监视器底板") { BackplateSettings(MonitorBackplates.of(profile), connected, model, slot) }
             }
-            if (section == "style") item("display-style") { Panel() {
-                DisplaySwitch(title = "竖屏显示", checked = config.showPortrait, enabled = connected,
-                    onCheckedChange = { model.change { setShowPortrait(it) } })
-                DisplaySwitch(title = "横屏显示", checked = config.showLandscape, enabled = connected,
-                    onCheckedChange = { model.change { setShowLandscape(it) } })
-                DisplaySwitch(title = "息屏显示", checked = config.showScreenOff, enabled = connected,
-                    onCheckedChange = { model.change { setShowScreenOff(it) } })
-                MonitorTextColorPreference(config, connected) { colors ->
-                    model.change { setTextColors(colors) }
+        }
+        item("items-heading") { Text("显示项目", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp)) }
+        val ordered = reorder.order ?: savedOrder
+        itemsIndexed(ordered, key = { _, id -> id }) { index, id ->
+            val item = configuredItems[id] ?: return@itemsIndexed
+            val layout = layouts[id] ?: return@itemsIndexed
+            val active = dragging == id
+            val movable = connected && !reorder.saving && !layout.freePositioned
+            val actions = if (movable && dragging == null) buildList {
+                if (ordered.subList(0, index).any { it !in fixedIds }) {
+                    add(CustomAccessibilityAction("上移") { reorder.moveAccessible(savedOrder, fixedIds, id, -1, saveOrder) })
                 }
-                DisplaySwitch(title = "粗体文字", checked = config.bold, enabled = connected,
-                    onCheckedChange = { model.change { setBold(it) } })
-            } }
-            item("items-heading") { Text("显示项目", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp)) }
-            val ordered = reorder.order ?: savedOrder
-            itemsIndexed(ordered, key = { _, id -> id }) { index, id ->
-                val item = configuredItems[id] ?: return@itemsIndexed
-                val layout = layouts[id] ?: return@itemsIndexed
-                val active = dragging == id
-                val movable = connected && !reorder.saving
-                val actions = if (movable && dragging == null) buildList {
-                    if (index > 0) add(CustomAccessibilityAction("上移") { reorder.moveAccessible(savedOrder, id, -1, saveOrder) })
-                    if (index < ordered.lastIndex) add(CustomAccessibilityAction("下移") { reorder.moveAccessible(savedOrder, id, 1, saveOrder) })
-                } else emptyList()
-                val card = if (active) Modifier.zIndex(1f).graphicsLayer {
-                    translationY = reorder.translation(id)
-                    shadowElevation = 8.dp.toPx()
-                    this.shape = shape
-                    clip = true
+                if (ordered.subList(index + 1, ordered.size).any { it !in fixedIds }) {
+                    add(CustomAccessibilityAction("下移") { reorder.moveAccessible(savedOrder, fixedIds, id, 1, saveOrder) })
                 }
-                else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
-                ItemCard(item, layout, connected && dragging == null, expanded == item.id, card, movable, active, actions,
-                    dragHandle = { modifier, gripOffset ->
-                        if (movable) with(reorder) {
-                            modifier.lockPageSwipe(lockPageSwipe).dragHandle(
-                                id, { savedOrder }, gripOffset, haptic, { expanded = null },
-                            ) { ids, settled -> saveOrder(ids, settled) }
-                        } else modifier
-                    },
-                    onToggle = { expanded = if (expanded == item.id) null else item.id },
-                    onEnabled = { enabled -> model.changeProfileItem(landscape, item.id) { setEnabled(enabled) } },
-                    editor = {
-                        ItemEditor(item, layout, config, connected, model, landscape,
-                            onReset = { model.resetProfileItem(landscape, item.id) },
-                            updateLayout = { transform -> model.changeProfileItem(landscape, item.id, transform) })
-                    })
+            } else emptyList()
+            val card = if (active) Modifier.zIndex(1f).graphicsLayer {
+                translationY = reorder.translation(id)
+                shadowElevation = 8.dp.toPx()
+                this.shape = shape
+                clip = true
             }
+            else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+            ItemCard(item, layout, connected && dragging == null, expanded == item.id, card, movable, active, actions,
+                dragHandle = { modifier, gripOffset ->
+                    if (movable) with(reorder) {
+                        modifier.lockPageSwipe(lockPageSwipe).dragHandle(
+                            id, { savedOrder }, { fixedIds }, gripOffset, haptic, { expanded = null },
+                        ) { ids, settled -> saveOrder(ids, settled) }
+                    } else modifier
+                },
+                onToggle = { expanded = if (expanded == item.id) null else item.id },
+                onEnabled = { enabled -> model.changeProfileItem(slot, item.id) { setEnabled(enabled) } },
+                editor = {
+                    ItemEditor(item, layout, config, connected, model, slot,
+                        onReset = { model.resetProfileItem(slot, item.id) },
+                        updateLayout = { transform -> model.changeProfileItem(slot, item.id, transform) })
+                })
         }
     }
 }
@@ -246,12 +297,35 @@ internal fun DisplayPage(
 private fun scalePercent(percent: Int) = if (percent == 0) 100f else percent.toFloat()
 
 @Composable
-private fun ProfileSlider(model: MonitorViewModel, landscape: Boolean, title: String, value: Float, enabled: Boolean,
-    min: Float, max: Float, decimals: Int = 0, suffix: String = "dp",
+private fun LayoutActions(
+    action: String?, config: Monitor.Configuration, slot: DisplaySlot, model: MonitorViewModel,
+    onAction: (String?) -> Unit,
+) {
+    when (action) {
+        "actions" -> WindowDialog(show = true, title = "布局操作", onDismissRequest = { onAction(null) }) {
+            TextButton("复制其他布局", onClick = { onAction("copy") })
+            TextButton(if (slot.isPanel) "清除面板布局" else "重置当前布局", onClick = { onAction("reset") })
+        }
+        "copy" -> WindowDialog(show = true, title = "复制到 ${slot.label}", onDismissRequest = { onAction(null) }) {
+            for (source in DisplaySlot.editableSlots) {
+                if (source == slot || (source.isPanel && !DisplayProfiles.panel(config, source).hasProfile())) continue
+                TextButton(source.label, onClick = { model.copyProfile(source, slot); onAction(null) })
+            }
+        }
+        "reset" -> WindowDialog(show = true, title = if (slot.isPanel) "清除面板布局" else "重置当前布局",
+            summary = if (slot.isPanel) "清除 ${slot.label} 的独立布局，并恢复跟随普通布局。" else "恢复 ${slot.label} 的默认布局。",
+            onDismissRequest = { onAction(null) }, confirmText = if (slot.isPanel) "清除" else "重置",
+            onConfirm = { model.resetProfile(slot); onAction(null) })
+    }
+}
+
+@Composable
+internal fun ProfileSlider(model: MonitorViewModel, slot: DisplaySlot, title: String, value: Float, enabled: Boolean,
+    min: Float, max: Float, decimals: Int = 0, suffix: String = "dp", steps: Int? = null,
     transform: Monitor.DisplayProfile.Builder.(Float) -> Unit) {
-    SliderField(title, value, enabled, min, max, decimals = decimals, suffix = suffix,
-        onPreview = { next -> model.previewProfile(landscape) { transform(next) } },
-        onCancel = model::cancelLayoutPreview) { next -> model.finishProfileEdit(landscape) { transform(next) } }
+    SliderField(title, value, enabled, min, max, decimals = decimals, suffix = suffix, steps = steps,
+        onPreview = { next -> model.previewProfile(slot) { transform(next) } },
+        onCancel = model::cancelLayoutPreview) { next -> model.finishProfileEdit(slot) { transform(next) } }
 }
 
 @Composable
@@ -295,7 +369,7 @@ private fun ItemCard(item: Monitor.Item, layout: Monitor.ItemLayout, connected: 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(layout.enabled, change, connected, name)
             MetricSettingsButton(expanded, connected) { playClick(); onToggle() }
-            Box(
+            if (!layout.freePositioned) Box(
                 dragHandle(
                     Modifier.size(48.dp).onGloballyPositioned { grip.handle = it }.semantics {
                         contentDescription = "拖动${name}排序"
@@ -366,7 +440,7 @@ private fun MetricSettingsButton(expanded: Boolean, enabled: Boolean, onClick: (
 
 @Composable
 private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: Monitor.Configuration,
-    connected: Boolean, model: MonitorViewModel, landscape: Boolean,
+    connected: Boolean, model: MonitorViewModel, slot: DisplaySlot,
     onReset: () -> Unit,
     updateLayout: (Monitor.ItemLayout.Builder.() -> Unit) -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -376,27 +450,25 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
                 setChargingOnly(only)
                 if (!only) clearChargingReplaces()
             } })
-        if (layout.chargingOnly) {
-            val targets = DisplayProfiles.stored(config, landscape).itemsList
-                .filter { it.id != item.id && ((it.enabled && !it.chargingOnly) || it.id == layout.chargingReplaces) }
+        if (layout.chargingOnly && !layout.freePositioned) {
+            val targets = DisplayProfiles.stored(config, slot).itemsList
+                .filter { it.id != item.id && !it.freePositioned && ((it.enabled && !it.chargingOnly) || it.id == layout.chargingReplaces) }
                 .sortedBy { it.order }.map { it.id }
             Choice("充电时", listOf("直接添加") + targets.map { "替换${Metrics.name(it)}" },
                 targets.indexOf(layout.chargingReplaces) + 1, connected) { index ->
                 updateLayout { setChargingReplaces(targets.getOrNull(index - 1).orEmpty()) }
             }
         }
-        DraftField("标签", item.label, connected,
-            valid = { it.codePointCount(0, it.length) <= 24 && !it.any(Char::isISOControl) },
-            summary = "留空隐藏", invalidMessage = "最多 24 个可见字符") {
-            model.changeItem(item.id) { setLabel(it) }
-        }
-        FloatField("标签字号（sp）", item.labelSp, connected, 5f, 32f) { model.changeItem(item.id) { setLabelSp(it) } }
+        LabelSettings(item, layout, connected, changeLayout = updateLayout) { model.changeItem(item.id, it) }
         val valueSizeTitle = when (item.id) {
             "time" -> "时间字号（sp）"
             "date" -> "日期字号（sp）"
             else -> "数值字号（sp）"
         }
         FloatField(valueSizeTitle, item.valueSp, connected, 5f, 32f) { model.changeItem(item.id) { setValueSp(it) } }
+        Choice("文字粗细", listOf("跟随整体", "常规", "粗体"), item.textWeight, connected) {
+            model.changeItem(item.id) { setTextWeight(it) }
+        }
         if (item.id == "time") {
             EditorGroup("时间格式")
             ClockPatternPreference(config, connected) { model.change { setClockPattern(it) } }
@@ -460,13 +532,37 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
                     if (suffix == defaultSuffix) clearUnitSuffix() else setUnitSuffix(suffix)
                 }
             }
+            ValueColorSettings(item, connected) { model.changeItem(item.id, it) }
         }
         EditorGroup("独立位置")
-        ProfileSlider(model, landscape, "水平偏移（dp）", layout.offsetXDp.toFloat(), connected, -100f, 100f) { value ->
-            DisplayProfiles.editItem(this, item.id) { setOffsetXDp(value.roundToInt()) }
+        DisplaySwitch(title = "自由移动", checked = layout.freePositioned, enabled = connected) {
+            updateLayout { setFreePositioned(it) }
         }
-        ProfileSlider(model, landscape, "垂直偏移（dp）", layout.offsetYDp.toFloat(), connected, -100f, 100f) { value ->
-            DisplayProfiles.editItem(this, item.id) { setOffsetYDp(value.roundToInt()) }
+        if (layout.freePositioned) {
+            Hint("以屏幕顶部中央为起点。正值向右、向下。")
+            val screen = LocalConfiguration.current
+            val shortSide = minOf(screen.screenWidthDp, screen.screenHeightDp)
+            val longSide = maxOf(screen.screenWidthDp, screen.screenHeightDp)
+            val halfWidth = ((if (slot.landscape) longSide else shortSide) / 2).coerceIn(1, 1000)
+            val height = (if (slot.landscape) shortSide else longSide).coerceIn(1, 1000)
+            val xRange = maxOf(halfWidth, kotlin.math.abs(layout.freeXDp)).toFloat()
+            val yMin = minOf(-100, layout.freeYDp).toFloat()
+            val yMax = maxOf(height, layout.freeYDp).toFloat()
+            ProfileSlider(model, slot, "自由水平偏移（dp）", layout.freeXDp.toFloat(), connected, -xRange, xRange) { value ->
+                DisplayProfiles.editItem(this, item.id) { setFreeXDp(value.roundToInt()) }
+            }
+            ProfileSlider(model, slot, "自由垂直偏移（dp）", layout.freeYDp.toFloat(), connected, yMin, yMax) { value ->
+                DisplayProfiles.editItem(this, item.id) { setFreeYDp(value.roundToInt()) }
+            }
+            EditorGroup("独立底板")
+            BackplateSettings(MonitorBackplates.of(layout), connected, model, slot, item.id)
+        } else {
+            ProfileSlider(model, slot, "水平偏移（dp）", layout.offsetXDp.toFloat(), connected, -100f, 100f) { value ->
+                DisplayProfiles.editItem(this, item.id) { setOffsetXDp(value.roundToInt()) }
+            }
+            ProfileSlider(model, slot, "垂直偏移（dp）", layout.offsetYDp.toFloat(), connected, -100f, 100f) { value ->
+                DisplayProfiles.editItem(this, item.id) { setOffsetYDp(value.roundToInt()) }
+            }
         }
         if (item.id == "cpu" || item.id == "gpu") {
             EditorGroup("显示方式")
@@ -486,25 +582,41 @@ private fun ItemEditor(item: Monitor.Item, layout: Monitor.ItemLayout, config: M
                     Choice("CPU 频率显示", listOf("最低–最高", "仅最高", "仅最低"), layout.cpuFrequencyMode, connected) {
                         updateLayout { setCpuFrequencyMode(it) }
                     }
+                    if (layout.cpuFrequencyMode == 0) {
+                        Choice("频率范围分隔符", listOf("短横线", "波浪线"), if (item.frequencyUseTilde) 1 else 0, connected) {
+                            model.changeItem(item.id) { setFrequencyUseTilde(it == 1) }
+                        }
+                    }
+                }
+                DisplaySwitch(title = "频率加括号", checked = !layout.hideFrequencyParentheses, enabled = connected,
+                    onCheckedChange = { updateLayout { setHideFrequencyParentheses(!it) } })
+                Choice("频率单位格式", listOf("MHz", "GHz", "自动"), item.frequencyUnit, connected) {
+                    model.changeItem(item.id) { setFrequencyUnit(it) }
                 }
                 DisplaySwitch(title = "显示频率单位", checked = layout.showFrequencyUnit, enabled = connected,
                     onCheckedChange = { updateLayout { setShowFrequencyUnit(it) } })
                 if (layout.showFrequencyUnit) {
-                    UnitSuffixField("频率单位", MetricFormat.frequencySuffix(item), "默认 MHz，留空隐藏", connected) { suffix ->
+                    val defaultUnit = if (item.frequencyUnit == 1) "GHz" else "MHz"
+                    UnitSuffixField("频率后缀", MetricFormat.frequencySuffix(item, defaultUnit), "自定义后缀，留空隐藏", connected) { suffix ->
                         model.changeItem(item.id) {
-                            if (suffix == "MHz") clearFrequencyUnitSuffix() else setFrequencyUnitSuffix(suffix)
+                            if (suffix == defaultUnit) clearFrequencyUnitSuffix() else setFrequencyUnitSuffix(suffix)
                         }
+                    }
+                    if (item.hasFrequencyUnitSuffix()) {
+                        TextButton("恢复默认频率后缀", enabled = connected, onClick = {
+                            model.changeItem(item.id) { clearFrequencyUnitSuffix() }
+                        })
                     }
                 }
             }
-            ProfileSlider(model, landscape, "柱状图 ↔ 占用率间距（dp）", layout.barUsageGapDp, connected, -20f, 40f, decimals = 1) { value ->
+            ProfileSlider(model, slot, "柱状图 ↔ 占用率间距（dp）", layout.barUsageGapDp, connected, -20f, 40f, decimals = 1) { value ->
                 DisplayProfiles.editItem(this, item.id) { setBarUsageGapDp(value) }
             }
-            ProfileSlider(model, landscape, "占用率 ↔ 频率间距（dp）", layout.usageFrequencyGapDp, connected, -20f, 40f, decimals = 1) { value ->
+            ProfileSlider(model, slot, "占用率 ↔ 频率间距（dp）", layout.usageFrequencyGapDp, connected, -20f, 40f, decimals = 1) { value ->
                 DisplayProfiles.editItem(this, item.id) { setUsageFrequencyGapDp(value) }
             }
         }
-        TextButton(text = "重置此项全部设置", enabled = connected, onClick = onReset)
+        TextButton(text = "重置此项设置", enabled = connected, onClick = onReset)
     }
 }
 
@@ -526,7 +638,7 @@ private fun displayPrimaryColor() =
     if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.primary else MiuixTheme.colorScheme.primary
 
 @Composable
-private fun displaySecondaryColor() =
+internal fun displaySecondaryColor() =
     if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) MaterialTheme.colorScheme.onSurfaceVariant else MiuixTheme.colorScheme.onSurfaceVariantSummary
 
 @Composable

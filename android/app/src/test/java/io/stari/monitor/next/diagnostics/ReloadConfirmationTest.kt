@@ -22,17 +22,18 @@ class ReloadConfirmationTest {
         .setBoottimeMs(15).setDisplay(display).build()
 
     private fun confirmed(report: Monitor.HostReport? = host, state: Monitor.State = backend): Boolean =
-        confirmsReload(state, report, "root-session", "request", requestedAt = 10, now = 20)
+        confirmsReload(state, report, "request", requestedAt = 10, now = 20)
 
     @Test
-    fun requiresMatchingRequestBuildSessionAndRevision() {
+    fun requiresMatchingRequestBuildAndRevisionAcrossBackendReconnects() {
         assertTrue(confirmed())
         assertFalse(confirmed(null))
         assertFalse(confirmed(host.toBuilder().setReloadToken("another").build()))
         assertFalse(confirmed(host.toBuilder().setBoottimeMs(9).build()))
         assertFalse(confirmed(host.toBuilder().setBoottimeMs(21).build()))
         assertFalse(confirmed(host.toBuilder().setVersion("older").build()))
-        assertFalse(confirmed(state = backend.toBuilder().setSessionId("restarted").build()))
+        assertTrue(confirmed(state = backend.toBuilder().setSessionId("restarted").build()))
+        assertFalse(confirmed(state = backend.toBuilder().clearSessionId().build()))
         assertFalse(confirmed(state = backend.toBuilder().setBackendVersion("older").build()))
         assertFalse(confirmed(state = backend.toBuilder().setRevision(8).build()))
     }

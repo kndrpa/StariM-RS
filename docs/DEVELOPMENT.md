@@ -70,19 +70,25 @@ Rust core 创建和验证完整配置。Android 提交配置时带上 `expected_
 
 设置页的监视器总开关 `enabled` 控制 SystemUI 表面与采样订阅。 `home_enabled` 单独控制 App 首页监测。SystemUI 重启按钮始终独立显示。显示模式、屏幕方向、息屏显示、粗体、采样周期和数值格式分别由配置字段控制。文字颜色按深浅场景分别保存，留空时跟随 SystemUI。
 
-竖屏和横屏分别存于 `Configuration.portrait_profile` / `landscape_profile`。布局包括整体及分项缩放、每行项目数、整体位置、分行偏移与间距、项目开关与顺序、单项水平和垂直偏移，以及 CPU/GPU 子项显示、间距和 MHz 开关。复制只替换当前方向的布局。SystemUI 只订阅当前方向需要的指标，首页只订阅页面用到的指标。
+普通竖屏和横屏分别存于 `Configuration.portrait_profile` 与 `landscape_profile`。每个方向另有通知中心布局，默认跟随普通，可独立编辑或隐藏。独立布局包含缩放、位置、安全区、项目开关与顺序、分行和对齐、文字与图标标签开关，以及 CPU/GPU 频率括号和子项间距。频率单位格式、范围分隔符、文字粗细、标签素材和数值颜色按指标共用。旧布局缺少标签开关时沿用先前的共用值。SystemUI 只订阅当前显示场景所需的指标，首页只订阅页面用到的指标。
 
-默认布局参考原版配置。竖屏默认 6 项，横屏多显示时间和交换空间，电流默认关闭。每行可以单独设置项目上限，首行默认最多 13 项，后续各行默认 7 项。各行使用固定数值列宽，超出可用宽度时按整行收紧。CPU 频率的最小值、最大值各有固定宽度。CPU、GPU 柱状图可分别切换彩色，GPU 0% 仍显示底柱。
+默认布局参考原版配置。竖屏默认 6 项，横屏多显示时间和交换空间，电流默认关闭。每行可以单独设置项目上限，首行默认最多 13 项，后续各行默认 7 项。各行使用固定数值列宽，超出可用宽度时按整行收紧。频率用固定宽度容纳所选格式。自动单位为同一频率范围使用统一单位，GHz 至少保留一位小数。CPU、GPU 柱状图可分别切换彩色，GPU 0% 仍显示底柱。
 
 拖动间距和偏移滑条时，App 每隔约 24 ms 把最新布局发给后端。后端校验本次布局，再转发给同一用户的 SystemUI，临时数值只留在内存。松手提交一次正式配置，保存或断开连接后清掉临时布局。保存布局会保留有效读数，更换 GPU 来源、电池电流上报单位或功耗倍率时重新采集对应指标。应用内预览复用相同渲染，只生成当前可见页面或监视条所需的模拟指标。预览配置留在当前会话，页面右下角标注「模拟数据」。
 
-横竖屏各自保存左、右安全区。竖屏默认左右各 17 dp，横屏默认均为 0 dp。监视条按扣除安全区后的宽度测量，每行超出可用宽度时收紧。两套方向布局均为必填，共用标签、字号和数值格式。修改 Rust 默认值后，在仓库根目录执行 `cargo run --locked -q -p stari-daemon -- --write-preview-state android/app/src/main/assets/preview-state.pb`，由 Rust 生成应用内默认配置。桌面测试校验两端一致。备份 JSON 上限为 128 KiB。
+横竖屏各自保存左、右安全区。竖屏默认左右各 17 dp，横屏默认均为 0 dp。监视条按扣除安全区后的宽度测量，每行超出可用宽度时收紧。两套方向布局均为必填，共用标签、字号和数值格式。修改 Rust 默认值后，在仓库根目录执行 `cargo run --locked -q -p stari-daemon -- --write-preview-state android/app/src/main/assets/preview-state.pb`，由 Rust 生成应用内默认配置。桌面测试校验两端一致。监视器配置备份 JSON 上限为 192 KiB。自选图标以裁剪后的 32 × 32 彩色像素存入对应指标，跟随配置备份和恢复。诊断导出会去除图片像素。
 
-首页根据宿主报告显示监视条状态。框架报告模块待更新时，首页状态卡显示独立的「重新加载」按钮，Root 连上且当前版本的后端就绪后才可点击。需要重启时，独立的「重启 SystemUI」按钮会打开确认框。Root Binder 校验 App 身份后请求重启，由 Android 重新拉起 SystemUI。
+首页根据宿主报告显示监视条状态。App 进入前台后，框架报告旧宿主可热重载且当前版本的 Root 后端就绪时，会自动发起热重载。需要重启时，首页和诊断页的「重启 SystemUI」按钮会打开确认框。Root Binder 校验 App 身份后请求重启，由 Android 重新拉起 SystemUI。
 
-`HostController` 管理唯一 SystemUI 表面，切换 overlay/status bar 前先移除旧表面。`MonitorStrip` 只渲染配置和样本，不做 I/O。颜色桥接、窗口 API 和 FPS 回调都可能受 ROM 限制；失败应报告不可用或未挂载，不应影响其他指标。
+`PanelBridge` 将原生通知和快捷设置回调、HyperOS 控制中心插件及窗口可见状态合成一个当前场景。锁屏本身使用普通场景。控制中心的独立设置暂缓，配置字段保留，识别到的控制中心沿用当前方向的普通布局。`HostController` 按场景将同一条监视条挂到对应面板，容器不可用时回到普通场景，并在宿主报告写明原因。SystemUI 热重载会交接已知的面板和插件加载状态，并一次性接入已经存在的控制中心窗口。窗口移除和模块退出时释放对应监听。
 
-模块要求 libxposed API 102。诊断页通过 service SDK 查询 SystemUI 当前加载的模块，与 Root 后端和监视条报告分开显示。覆盖升级后的手动重载使用框架返回的目标句柄。旧代在主线程卸载窗口并停止订阅、后台线程和帧率监听，再交接 SystemUI 的窗口引用和颜色值。新代替换仍需运行的状态栏回调，释放其余旧回调。App 收到框架成功结果后还会核对新版宿主的请求标识、配置版本及显示状态。首次加载具备交接能力的版本需要重启 SystemUI。[libxposed API 102](https://github.com/libxposed/api/pull/62)
+`DisplayProfile.backplate` 保存当前场景的底板参数，缺省关闭。跟随普通布局时同时继承底板，独立布局分别保存；复制、预览和备份沿用同一配置路径。`MonitorStrip` 缓存包含行内缩放与单项偏移的内容包围框，用一个圆角矩形绘制底板。测量预留上下留白和指定高度，单项垂直偏移变化时重新测量；防烧屏微移同步更新包围框。底板不新增采样或轮询。
+
+自由移动的指标按场景保存坐标和 `ItemLayout.free_backplate`，单独绘制底板与内容。`DisplayProfile.text_shadow_strength` 接受 0–500，缺省值为 100。阴影开关随场景保存。
+
+`MonitorStrip` 只渲染配置和样本。区间颜色按有效样本判断，过期后恢复普通颜色。功耗区间比较校准后瓦数的绝对值，指定充放电的规则使用采样报告的方向。电池电流区间使用 A，例如 500 mA 填 0.5 A。颜色桥接、窗口 API 和 FPS 回调受 ROM 支持情况影响，诊断页会显示当前挂载或不可用状态。
+
+模块要求 libxposed API 102。App 通过 service SDK 查询 SystemUI 当前加载的模块，诊断页分别显示模块、Root 后端和监视条状态。自动热重载使用框架返回的目标句柄。旧代在主线程卸载窗口并停止订阅、后台线程和帧率监听，再交接 SystemUI 的窗口引用和颜色值。新代替换仍需运行的状态栏回调，释放其余旧回调。App 收到框架成功结果后还会核对新版宿主的请求标识、配置版本及显示状态。首次加载具备交接能力的版本需要重启 SystemUI。[libxposed API 102](https://github.com/libxposed/api/pull/62)
 
 SystemUI 根据 Android 电池状态广播切换当前横竖屏的充电布局。充电中或接电且已充满时，仅充电显示的项目可加入布局，或占用一个常驻项目的位置。目标未显示或已被前一项替换时，充电项目按自己的顺序加入。监视条与采样需求从切换后的布局计算。应用内模拟充电复用相同规则。
 
@@ -129,6 +135,8 @@ Gradle 走项目的 Wrapper，Rust 依赖使用 `Cargo.lock`。构建脚本通�
 ./scripts/build.ps1 -VerifyOnly
 ```
 
+上述命令和 GitHub Actions 使用公开源码完成构建与校验，生成未签名 APK。[发行文件说明](../releases/README.md)
+
 脚本默认从 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 查找 SDK，也可以传 `-AndroidSdk '<SDK 路径>'`。使用独立安装的 NDK 时传 `-AndroidNdk '<NDK 路径>'` 或设置 `ANDROID_NDK_HOME`。脚本检查 Rust 格式、测试和 Clippy，构建 arm64 Rust 库，再运行 Android Release 构建、Lint、单测和打包校验。
 
 Rust 构建会将仓库、用户及自定义 Cargo／Rustup 目录映射为通用的 `/build` 路径，保留已有编译参数，结束后恢复原有参数环境。打包时检查 DEX 与原生库，发现仍含这些本机路径时拒绝生成发行文件。
@@ -143,7 +151,22 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ./android/gradlew.bat -p ./android :app:lintRelease --no-daemon
 ```
 
-应用版本和最低 SDK 从 `release.properties` 读取。更新版本时同步 `Cargo.toml` 的工作区版本和 `Cargo.lock`，打包脚本会核对 APK 与 Rust 后端版本一致。发行目录、文件名与 Git 标签使用公开版本号。打包脚本核验 APK 签名、Xposed 元数据、arm64、16 KiB 对齐、内置许可和调试入口隔离。构建脚本加 `-Tag v版本号` 时，从当前干净工作区对应的标签生成发行源码包，并记录提交号、签名摘要和产物校验值。[GitHub Releases 发行步骤](../releases/README.md)
+应用版本和最低 SDK 从 `release.properties` 读取。更新版本时同步 `Cargo.toml` 的工作区版本和 `Cargo.lock`，打包脚本会核对 APK 与 Rust 后端版本一致。发行目录、文件名与 Git 标签使用公开版本号。打包脚本核验 APK 签名、Xposed 元数据、arm64、16 KiB 对齐、内置许可和调试入口隔离。
+
+### 项目发行
+
+本项目的发行包使用专用签名，正式签名私钥由本项目保管。构建环境通过 `STARI_SIGNING_KEYSTORE`、`STARI_SIGNING_LINEAGE` 和 `STARI_SIGNING_PASSWORD` 指定密钥库、签名沿袭文件和密码。发行脚本会校验项目证书及沿袭。
+
+更新 [README](../README.md) 和 [更新日志](CHANGELOG.md)，提交源码后，创建对应版本的标签并构建。
+
+```powershell
+$releaseInfo = ConvertFrom-StringData (Get-Content release.properties -Raw)
+$releaseTag = 'v' + $releaseInfo.versionName
+git tag -a $releaseTag -m "StariM RS $($releaseInfo.versionName)"
+./scripts/build.ps1 -Tag $releaseTag
+```
+
+`-Tag` 从干净工作区对应的标签生成源码包，构建清单记录提交号、签名摘要和产物校验值。推送发行提交和标签后，在 GitHub Releases 上传 APK、源码包与 `SHA256SUMS.txt`，发布说明包含升级方式和本次改动。RC 与预览版标为预发布，正式版设为 Latest。[发行附件](../releases/README.md)
 
 ### 清理生成物
 
@@ -161,6 +184,6 @@ cargo clean
 
 - 新增/修改传输字段：编辑 `protocol/monitor.proto`，同时检查 Rust `stari-protocol` 与 Java/Kotlin 生成代码消费者。
 - 新增/修改指标：先实现 `crates/core/src/readers.rs` 并补解析/无效/有效零测试，再更新配置默认值、订阅需求、UI 格式化、能力诊断和文档。
-- 修改显示设置：检查 `DisplayPage.kt`、`DisplayProfiles.kt`、Rust 布局校验与配置序列化、`HostController` 与 `MonitorStrip`；竖屏和横屏的每行项目数分别保存在各自的 `DisplayProfile` 中。项内偏移使用带符号的水平和垂直 dp 值。新增或缺省的行用 7 项和 2 dp 间距。
-- 修改 Root IPC 或权限：同步 AIDL、Root Binder 与 Provider、`CallerPolicy`和 Rust Android FD 入口；拒绝路径也需测试。
+- 修改显示设置时检查 `DisplayPage.kt`、`DisplayProfiles.kt`、Rust 布局校验与配置序列化、`HostController` 与 `MonitorStrip`。行的设置保存在各场景的 `DisplayProfile` 中。项内偏移使用带符号的水平和垂直 dp 值。新增或缺省的行默认居中，最多 7 项，项目间距 2 dp。
+- 修改 Root IPC 或权限时，同步 AIDL、Root Binder 与 Provider、`CallerPolicy` 和 Rust Android FD 入口，并验证拒绝路径。
 - Release 前运行完整 `scripts/build.ps1` 并检查 manifest。

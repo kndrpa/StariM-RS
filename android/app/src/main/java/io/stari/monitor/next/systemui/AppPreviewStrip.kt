@@ -13,15 +13,15 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun AppPreviewStrip(
-    config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int,
-    samples: State<Map<String, Monitor.Sample>>?, modifier: Modifier = Modifier
+    config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int, dark: Boolean,
+    samples: State<Map<String, Monitor.Sample>>?, modifier: Modifier = Modifier, freePositioned: Boolean = false,
 ) {
-    AndroidView(factory = ::PreviewSurface, modifier = modifier,
-        update = { it.render(config, profile, tint, samples?.value.orEmpty()) })
+    AndroidView(factory = { PreviewSurface(it, freePositioned) }, modifier = modifier,
+        update = { it.render(config, profile, tint, dark, samples?.value.orEmpty()) })
 }
 
-private class PreviewSurface(context: Context) : FrameLayout(context) {
-    private val strip = MonitorStrip(context)
+private class PreviewSurface(context: Context, private val freePositioned: Boolean) : FrameLayout(context) {
+    private val strip = MonitorStrip(context, freePositioned)
     private var appliedProfile: Monitor.DisplayProfile? = null
     private var showClock = false
     private val clockTick = Runnable { strip.updateClock(); scheduleClock() }
@@ -49,18 +49,18 @@ private class PreviewSurface(context: Context) : FrameLayout(context) {
         }
     }
 
-    fun render(config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int, samples: Map<String, Monitor.Sample>) {
+    fun render(config: Monitor.Configuration, profile: Monitor.DisplayProfile, tint: Int, dark: Boolean, samples: Map<String, Monitor.Sample>) {
         strip.configure(config, profile)
-        strip.translationY = (profile.offsetYDp * resources.displayMetrics.density).roundToInt().toFloat()
+        if (!freePositioned) strip.translationY = (profile.offsetYDp * resources.displayMetrics.density).roundToInt().toFloat()
         if (appliedProfile != profile) {
             appliedProfile = profile
-            val clockVisible = profile.itemsList.any { it.enabled && (it.id == "time" || it.id == "date") }
+            val clockVisible = strip.displayedItems().any { it == "time" || it == "date" }
             if (showClock != clockVisible) {
                 showClock = clockVisible
                 scheduleClock()
             }
         }
-        strip.tint(tint)
+        strip.tint(tint, darkTheme = dark)
         strip.update(samples, true)
     }
 }

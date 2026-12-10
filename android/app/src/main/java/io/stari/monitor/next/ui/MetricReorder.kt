@@ -18,7 +18,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 internal class MetricReorder(private val list: LazyListState, private val edge: Float) {
-    private class Drag(val id: String, val origin: List<String>, val firstIndex: Int, top: Float, val gripY: Float) {
+    private class Drag(val id: String, val origin: List<String>, val fixed: Set<String>, val firstIndex: Int, top: Float, val gripY: Float) {
         var top by mutableFloatStateOf(top)
     }
 
@@ -41,29 +41,31 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
     }
 
     fun moveAccessible(
-        ids: List<String>, id: String, direction: Int, save: (List<String>, () -> Unit) -> Unit
+        ids: List<String>, fixed: Set<String>, id: String, direction: Int, save: (List<String>, () -> Unit) -> Unit
     ): Boolean {
         if (order != null) return false
         val from = ids.indexOf(id)
-        val to = from + direction
-        if (from < 0 || to !in ids.indices) return false
-        val next = ids.toMutableList().apply { add(to, removeAt(from)) }
+        if (from < 0 || id in fixed) return false
+        val to = generateSequence(from + direction) { it + direction }
+            .takeWhile { it in ids.indices }.firstOrNull { ids[it] !in fixed } ?: return false
+        val next = move(ids, fixed, from, to)
         order = next
-        save(next) { order = null }
+        save(next.filterNot { it in fixed }) { order = null }
         return true
     }
 
     fun Modifier.dragHandle(
-        id: String, ids: () -> List<String>, gripTop: () -> Float, haptic: HapticFeedback,
+        id: String, ids: () -> List<String>, fixedIds: () -> Set<String>, gripTop: () -> Float, haptic: HapticFeedback,
         onStart: () -> Unit, save: (List<String>, () -> Unit) -> Unit
     ) = pointerInput(this@MetricReorder, id) {
         detectDragGesturesAfterLongPress(
             onDragStart = { position ->
                 val sequence = ids()
+                val fixed = fixedIds()
                 val row = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
                 val index = sequence.indexOf(id)
-                if (order == null && row != null && index >= 0) {
-                    drag = Drag(id, sequence, row.index - index, row.offset.toFloat(), gripTop() + position.y)
+                if (order == null && row != null && index >= 0 && id !in fixed) {
+                    drag = Drag(id, sequence, fixed, row.index - index, row.offset.toFloat(), gripTop() + position.y)
                     order = sequence
                     onStart()
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -83,7 +85,7 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
                 if (active != null && next != null) {
                     if (next == active.origin) cancel() else {
                         drag = null
-                        save(next) { order = null }
+                        save(next.filterNot { it in active.fixed }) { order = null }
                     }
                 }
             },
@@ -122,8 +124,8 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
         val upper = layout.viewportStartOffset + zone
         val lower = layout.viewportEndOffset - zone
         return when {
-            pointer < upper && sequence.first() != active.id && list.canScrollBackward -> (pointer - upper) / zone
-            pointer > lower && sequence.last() != active.id && list.canScrollForward -> (pointer - lower) / zone
+            pointer < upper && sequence.first { it !in active.fixed } != active.id && list.canScrollBackward -> (pointer - upper) / zone
+            pointer > lower && sequence.last { it !in active.fixed } != active.id && list.canScrollForward -> (pointer - lower) / zone
             else -> 0f
         }.coerceIn(-1f, 1f)
     }
@@ -141,11 +143,22 @@ internal class MetricReorder(private val list: LazyListState, private val edge: 
         val probe = active.top + active.gripY
         val target = visible.asSequence()
             .filter { sequence.getOrNull(it.index - active.firstIndex) == it.key }
+            .filter { it.key !in active.fixed }
             .filter { (it.index - row.index) * direction > 0 }
             .filter { (probe - (it.offset + it.size / 2f)) * direction >= 0f }
             .maxByOrNull { it.index * direction } ?: return
         val to = target.index - active.firstIndex
         list.requestScrollToItem(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
-        order = sequence.toMutableList().apply { add(to, removeAt(from)) }
+        order = move(sequence, active.fixed, from, to)
+    }
+
+    private fun move(ids: List<String>, fixed: Set<String>, from: Int, to: Int): List<String> {
+        val slots = ids.indices.filter { ids[it] !in fixed }
+        val movable = slots.map { ids[it] }.toMutableList()
+        val id = movable.removeAt(slots.indexOf(from))
+        movable.add(slots.indexOf(to), id)
+        return ids.toMutableList().apply {
+            slots.forEachIndexed { index, slot -> this[slot] = movable[index] }
+        }
     }
 }

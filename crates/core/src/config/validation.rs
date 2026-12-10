@@ -1,5 +1,8 @@
 use super::{CONFIG_SCHEMA_VERSION, IDS};
-use stari_protocol::wire::{Configuration, DisplayProfile, Row};
+use stari_protocol::wire::{
+    Configuration, DisplayProfile, Item, MonitorBackplate, PanelMode, PowerDirection, Row,
+    ValueColorRule,
+};
 use std::collections::BTreeSet;
 
 pub fn validate_config(c: &Configuration) -> Result<(), String> {
@@ -27,6 +30,23 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
     for profile in [&c.portrait_profile, &c.landscape_profile] {
         validate_display_profile(profile.as_ref().ok_or("Missing orientation layout")?)?;
     }
+    for panel in [
+        &c.portrait_notifications,
+        &c.portrait_controls,
+        &c.landscape_notifications,
+        &c.landscape_controls,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mode = PanelMode::try_from(panel.mode).map_err(|_| "Unknown panel display mode")?;
+        if mode == PanelMode::Independent && panel.profile.is_none() {
+            return Err("Missing independent panel layout".into());
+        }
+        if let Some(profile) = &panel.profile {
+            validate_display_profile(profile)?;
+        }
+    }
     if c.items.len() != IDS.len() {
         return Err("Configuration must contain every supported item exactly once".into());
     }
@@ -37,6 +57,12 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
         }
         if item.label.chars().count() > 24 || item.label.chars().any(char::is_control) {
             return Err("Labels may contain at most 24 printable characters".into());
+        }
+        if let Some(icon) = &item.label_icon
+            && ((icon.size_dp != 0 && !(4..=40).contains(&icon.size_dp))
+                || !valid_icon_pixels(&icon.custom_argb))
+        {
+            return Err(format!("Invalid label icon for {}", item.id));
         }
         if !(5.0..=32.0).contains(&item.label_sp) || !(5.0..=32.0).contains(&item.value_sp) {
             return Err(format!("Invalid font size: {}", item.id));
@@ -68,8 +94,81 @@ pub fn validate_config(c: &Configuration) -> Result<(), String> {
         }) {
             return Err(format!("Invalid unit suffix for {}", item.id));
         }
+        if item.label_separator > 2
+            || item.text_weight > 2
+            || item.frequency_unit > 2
+            || (!matches!(item.id.as_str(), "cpu" | "gpu") && item.frequency_unit != 0)
+            || (item.id != "cpu" && item.frequency_use_tilde)
+        {
+            return Err(format!("Invalid text format for {}", item.id));
+        }
+        validate_value_colors(item)?;
     }
     Ok(())
+}
+
+fn valid_icon_pixels(encoded: &str) -> bool {
+    // 4096 bytes produce 5462 Base64 characters and two padding characters.
+    encoded.is_empty()
+        || (encoded.len() == 5464
+            && encoded
+                .split_at_checked(5462)
+                .is_some_and(|(pixels, padding)| {
+                    padding == "=="
+                        && pixels.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                        })
+                }))
+}
+
+fn validate_value_colors(item: &Item) -> Result<(), String> {
+    let rules = &item.value_color_rules;
+    let supported = matches!(
+        item.id.as_str(),
+        "cpu_temperature"
+            | "battery_temperature"
+            | "battery_power"
+            | "battery_level"
+            | "fps"
+            | "cpu"
+            | "gpu"
+            | "battery_current"
+    );
+    if (!supported && (item.value_colors_enabled || item.color_label || !rules.is_empty()))
+        || rules.len() > 12
+    {
+        return Err(format!("Invalid value colors for {}", item.id));
+    }
+    let any = PowerDirection::AnyDirection as i32;
+    for (index, rule) in rules.iter().enumerate() {
+        let invalid = rule.minimum.is_none() && rule.maximum.is_none()
+            || [rule.minimum, rule.maximum]
+                .into_iter()
+                .flatten()
+                .any(|limit| !limit.is_finite())
+            || rule.minimum.zip(rule.maximum).is_some_and(|(low, high)| {
+                low > high || (low == high && (rule.exclude_minimum || rule.exclude_maximum))
+            })
+            || PowerDirection::try_from(rule.direction).is_err()
+            || (item.id != "battery_power" && rule.direction != any);
+        if invalid {
+            return Err(format!("Invalid value color range for {}", item.id));
+        }
+        if rules[..index].iter().any(|prior| {
+            (rule.direction == any || prior.direction == any || rule.direction == prior.direction)
+                && !range_before(rule, prior)
+                && !range_before(prior, rule)
+        }) {
+            return Err(format!("Overlapping value color ranges for {}", item.id));
+        }
+    }
+    Ok(())
+}
+
+fn range_before(left: &ValueColorRule, right: &ValueColorRule) -> bool {
+    left.maximum.zip(right.minimum).is_some_and(|(high, low)| {
+        high < low || (high == low && (left.exclude_maximum || right.exclude_minimum))
+    })
 }
 
 fn valid_clock_pattern(pattern: &str) -> bool {
@@ -88,9 +187,32 @@ fn valid_row(row: &Row) -> bool {
     row.offset_x_dp.unsigned_abs() <= 1000
         && (-20.0..=100.0).contains(&row.item_spacing_dp)
         && (1..=IDS.len() as u32).contains(&row.items_per_row)
+        && row.alignment <= 2
+}
+
+fn valid_backplate(plate: &MonitorBackplate) -> bool {
+    plate.width_dp <= 2000
+        && plate.height_dp <= 500
+        && plate.horizontal_padding_dp <= 80
+        && plate.vertical_padding_dp <= 80
+        && plate.corner_radius_dp <= 250
 }
 
 pub fn validate_display_profile(profile: &DisplayProfile) -> Result<(), String> {
+    if !profile.backplate.as_ref().is_none_or(valid_backplate)
+        || profile
+            .items
+            .iter()
+            .any(|item| !item.free_backplate.as_ref().is_none_or(valid_backplate))
+    {
+        return Err("Invalid monitor backplate size".into());
+    }
+    if profile
+        .text_shadow_strength
+        .is_some_and(|strength| strength > 500)
+    {
+        return Err("Invalid text shadow strength".into());
+    }
     if profile.offset_x_dp.unsigned_abs() > 1000
         || profile.offset_y_dp.unsigned_abs() > 1000
         || !(-20.0..=100.0).contains(&profile.row_spacing_dp)
@@ -132,6 +254,9 @@ pub fn validate_display_profile(profile: &DisplayProfile) -> Result<(), String> 
         if item.cpu_frequency_mode > 2 || (item.id != "cpu" && item.cpu_frequency_mode != 0) {
             return Err("Invalid CPU frequency mode".into());
         }
+        if item.hide_frequency_parentheses && !matches!(item.id.as_str(), "cpu" | "gpu") {
+            return Err("Unexpected frequency parentheses option".into());
+        }
         if !item.charging_replaces.is_empty()
             && (!item.charging_only
                 || item.charging_replaces == item.id
@@ -141,6 +266,8 @@ pub fn validate_display_profile(profile: &DisplayProfile) -> Result<(), String> 
         }
         if item.offset_x_dp.unsigned_abs() > 1000
             || item.offset_y_dp.unsigned_abs() > 1000
+            || item.free_x_dp.unsigned_abs() > 1000
+            || item.free_y_dp.unsigned_abs() > 1000
             || !(-20.0..=100.0).contains(&item.bar_usage_gap_dp)
             || !(-20.0..=100.0).contains(&item.usage_frequency_gap_dp)
         {

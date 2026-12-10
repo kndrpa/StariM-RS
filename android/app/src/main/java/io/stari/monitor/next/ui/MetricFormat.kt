@@ -49,8 +49,8 @@ object MetricFormat {
     fun suffix(item: Monitor.Item, default: String = item.unit): String =
         if (item.hasUnitSuffix()) item.unitSuffix else default
 
-    fun frequencySuffix(item: Monitor.Item): String =
-        if (item.hasFrequencyUnitSuffix()) item.frequencyUnitSuffix else "MHz"
+    fun frequencySuffix(item: Monitor.Item, unit: String = "MHz"): String =
+        if (item.hasFrequencyUnitSuffix()) item.frequencyUnitSuffix else unit
 
     fun networkSuffix(item: Monitor.Item, baseUnit: String): String =
         baseUnit + suffix(item, "/s")

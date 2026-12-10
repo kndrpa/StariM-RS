@@ -1,6 +1,8 @@
 package io.stari.monitor.next.systemui
 
 import io.stari.monitor.next.protocol.Monitor
+import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.DisplaySlot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -48,6 +50,46 @@ class HostDisplayStateTest {
         val screenOff = change.toBuilder().setShowScreenOff(true).build()
         val visible = HostDisplayState.resolve(screenOff, null, landscape = false, charging = false)
         assertNull(visible.hiddenReason(interactive = false))
+    }
+
+    @Test
+    fun panelLayoutsKeepFollowedSettingsAndMatchScenePreviews() {
+        val slot = DisplaySlot(false, Monitor.PanelScene.NOTIFICATIONS)
+        val builder = config.toBuilder()
+        val edited = landscape.toBuilder().setOffsetYDp(42).build()
+        DisplayProfiles.saveProfile(builder, slot, edited)
+        DisplayProfiles.setPanelMode(builder, slot, Monitor.PanelMode.FOLLOW_NORMAL)
+        assertEquals(portrait, DisplayProfiles.stored(builder.build(), slot))
+        DisplayProfiles.setPanelMode(builder, slot, Monitor.PanelMode.INDEPENDENT)
+        val state = HostDisplayState.resolve(builder.build(), null, false, false, slot.scene)
+        assertEquals(edited, state.activeProfile)
+        val preview = Monitor.LayoutPreview.newBuilder().setProfile(portrait)
+        state.updatePreview(preview.build())
+        assertEquals(edited, state.renderedProfile)
+        state.updatePreview(preview.setScene(slot.scene).build())
+        assertEquals(DisplayProfiles.resolveCharging(config, portrait, charging = false), state.renderedProfile)
+        DisplayProfiles.setPanelMode(builder, slot, Monitor.PanelMode.HIDDEN)
+        val hidden = HostDisplayState.resolve(builder.build(), null, false, false, slot.scene)
+        assertEquals("竖屏 · 通知中心 已隐藏监视条", hidden.hiddenReason(interactive = true))
+        assertEquals(emptyList<String>(), hidden.expectedItems)
+    }
+
+    @Test
+    fun controlsUseNormalLayoutAndKeepTheirSavedSettings() {
+        val saved = portrait.toBuilder().setOffsetYDp(42).build()
+        for (isLandscape in listOf(false, true)) {
+            val slot = DisplaySlot(isLandscape, Monitor.PanelScene.CONTROLS)
+            val builder = config.toBuilder()
+            DisplayProfiles.saveProfile(builder, slot, saved)
+            DisplayProfiles.setPanelMode(builder, slot, Monitor.PanelMode.HIDDEN)
+            val configured = builder.build()
+            val state = HostDisplayState.resolve(configured, null, isLandscape, false, slot.scene)
+            assertEquals(slot, state.slot)
+            val normal = DisplayProfiles.stored(configured, isLandscape)
+            assertEquals(DisplayProfiles.resolveCharging(configured, normal, false), state.renderedProfile)
+            assertNull(state.hiddenReason(interactive = true))
+            assertEquals(saved, DisplayProfiles.panel(configured, slot).profile)
+        }
     }
 
     @Test

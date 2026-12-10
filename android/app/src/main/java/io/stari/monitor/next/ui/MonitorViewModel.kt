@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.stari.monitor.next.data.BackendException
 import io.stari.monitor.next.data.MonitorRepository
+import io.stari.monitor.next.data.MonitorState
 import io.stari.monitor.next.diagnostics.AppTimeline
 import io.stari.monitor.next.diagnostics.DiagnosticBundle
 import io.stari.monitor.next.diagnostics.DiagnosticLog
@@ -19,6 +20,7 @@ import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
 import io.stari.monitor.next.diagnostics.confirmsReload
 import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.DisplaySlot
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.root.RootBackendManager
 import kotlinx.coroutines.CancellationException
@@ -27,7 +29,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +57,18 @@ internal data class BackupDialogState(
 
 internal data class BackupExport(val name: String, val text: String)
 
-private const val MAX_BACKUP_BYTES = 128 * 1024
+internal data class ReloadRequest(
+    val pid: Int,
+    val token: String,
+    val requestedAt: Long,
+) {
+    fun confirmedBy(current: MonitorState): Boolean =
+        current.snapshot?.let {
+            confirmsReload(it, current.host, token, requestedAt, SystemClock.elapsedRealtime())
+        } == true
+}
+
+private const val MAX_BACKUP_BYTES = 192 * 1024
 
 class MonitorViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = MonitorRepository(viewModelScope, application)
@@ -98,6 +114,8 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     val preview = _preview.asStateFlow()
     private val _layoutPreview = MutableStateFlow<Monitor.LayoutPreview?>(null)
     val layoutPreview = _layoutPreview.asStateFlow()
+    private val _editedDisplaySlot = MutableStateFlow<DisplaySlot?>(null)
+    internal val editedDisplaySlot = _editedDisplaySlot.asStateFlow()
     private val pendingLayout = Channel<Monitor.LayoutPreview>(Channel.CONFLATED)
     private var layoutGeneration = 0L
     private var remotePreview = false
@@ -110,8 +128,9 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     internal val reloadingMonitor = _reloadingMonitor.asStateFlow()
     private val _restartingSystemUi = MutableStateFlow(false)
     internal val restartingSystemUi = _restartingSystemUi.asStateFlow()
-    private val _reloadRecoveryPid = MutableStateFlow<Int?>(null)
-    internal val reloadRecoveryPid = _reloadRecoveryPid.asStateFlow()
+    private val _reloadRecovery = MutableStateFlow<ReloadRequest?>(null)
+    internal val reloadRecovery = _reloadRecovery.asStateFlow()
+    private var confirmedReloadPid: Int? = null
     private val defaults by lazy {
         getApplication<Application>().assets.open("preview-state.pb").use {
             Monitor.Response.parseFrom(it).state.config
@@ -199,8 +218,20 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
     fun refresh() = enqueue { repository.refresh() }
     fun retry() = repository.retry()
 
-    internal suspend fun observeSystemUiModule(poll: Boolean) {
-        SystemUiModule.observeStatus(getApplication(), poll).collect(::updateSystemUiModule)
+    internal suspend fun observeSystemUiModule(poll: Boolean, autoReload: Boolean) {
+        val statuses = SystemUiModule.observeStatus(getApplication(), poll).onEach(::updateSystemUiModule)
+        if (!autoReload) {
+            statuses.collect {}
+            return
+        }
+        val sessions = state.map { current ->
+            current.snapshot?.takeIf { it.isReloadBackendReady() }?.sessionId
+        }.distinctUntilChanged()
+        combine(statuses, connection.map { it.connected }.distinctUntilChanged(), sessions) { status, connected, session ->
+            status.pid.takeIf { status.canReload && connected && session != null }
+        }.collect { pid ->
+            if (pid != null) reloadMonitor(pid)
+        }
     }
 
     internal suspend fun refreshSystemUiModule() {
@@ -209,46 +240,57 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
 
     private fun updateSystemUiModule(status: SystemUiModuleStatus) {
         _systemUiModule.value = status
-        if (status.pid != null && status.pid != _reloadRecoveryPid.value) {
-            _reloadRecoveryPid.value = null
+        if (status.pid != null && status.pid != confirmedReloadPid) confirmedReloadPid = null
+        val recovery = _reloadRecovery.value ?: return
+        if (status.pid != null && status.pid != recovery.pid) {
+            _reloadRecovery.value = null
+        } else if (connection.value.connected && recovery.confirmedBy(state.value)) {
+            confirmedReloadPid = recovery.pid
+            _reloadRecovery.value = null
         }
     }
 
-    internal fun reloadMonitor() {
+    private fun reloadMonitor(pid: Int) {
         val backend = state.value.snapshot ?: return
-        if (_reloadingMonitor.value || _restartingSystemUi.value || _reloadRecoveryPid.value != null ||
-            !_systemUiModule.value.canReload || !connection.value.connected ||
+        val module = _systemUiModule.value
+        if (_reloadingMonitor.value || _restartingSystemUi.value || _reloadRecovery.value?.pid == pid ||
+            confirmedReloadPid == pid || _preview.value != null ||
+            !module.canReload || module.pid != pid || !connection.value.connected ||
             !backend.isReloadBackendReady()
         ) return
         _reloadingMonitor.value = true
         viewModelScope.launch {
-            val token = UUID.randomUUID().toString()
-            val requestedAt = SystemClock.elapsedRealtime()
-            var requestedPid: Int? = null
+            val request = ReloadRequest(pid, UUID.randomUUID().toString(), SystemClock.elapsedRealtime())
+            var requested = false
             try {
                 val confirmed = withTimeoutOrNull(20_000) {
-                    SystemUiModule.reload(
-                        getApplication(), token,
+                    val reloaded = SystemUiModule.reload(
+                        getApplication(), pid, request.token,
                         checkBackend = {
-                            connection.value.connected && state.value.snapshot?.sessionId == backend.sessionId
+                            connection.value.connected && _preview.value == null && state.value.snapshot?.let {
+                                it.sessionId == backend.sessionId && it.isReloadBackendReady()
+                            } == true
                         },
-                        onRequest = { requestedPid = it },
+                        onRequest = { requested = true },
                     )
+                    if (!reloaded) return@withTimeoutOrNull false
                     combine(state, connection) { current, root ->
-                        root.connected && current.snapshot?.let {
-                            confirmsReload(it, current.host, backend.sessionId, token, requestedAt, SystemClock.elapsedRealtime())
-                        } == true
+                        root.connected && request.confirmedBy(current)
                     }.first { it }
-                }
-                if (confirmed == null) throw IOException("等待新版监视器确认超时")
+                } ?: throw IOException("等待新版监视器确认超时")
+                if (!confirmed) return@launch
+                confirmedReloadPid = pid
                 pendingMessages.trySend("监视器已重新加载")
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                _reloadRecoveryPid.value = requestedPid
                 DiagnosticLog.error("xposed-service", "Monitor reload failed", error)
-                val message = error.message ?: "监视器重新加载失败"
-                showError(if (requestedPid == null) message else "$message，可重启 SystemUI 恢复")
+                val currentPid = _systemUiModule.value.pid
+                if (requested && (currentPid == null || currentPid == pid)) {
+                    _reloadRecovery.value = request
+                    updateSystemUiModule(_systemUiModule.value)
+                    if (_reloadRecovery.value != null) showError("监视器重新加载未完成，可重启 SystemUI 恢复")
+                }
             } finally {
                 _reloadingMonitor.value = false
             }
@@ -400,21 +442,27 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-    fun changeProfile(landscape: Boolean, transform: Monitor.DisplayProfile.Builder.() -> Unit) = change {
-        applyProfileEdit(landscape, transform)
+    internal fun setEditedDisplaySlot(slot: DisplaySlot) {
+        _editedDisplaySlot.value = slot
     }
 
-    private fun Monitor.Configuration.Builder.applyProfileEdit(landscape: Boolean, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
-        val updated = DisplayProfiles.stored(build(), landscape).toBuilder().apply(transform)
-        if (landscape) setLandscapeProfile(updated) else setPortraitProfile(updated)
+    internal fun changeProfile(slot: DisplaySlot, transform: Monitor.DisplayProfile.Builder.() -> Unit) = change {
+        applyProfileEdit(slot, transform)
     }
 
-    fun previewProfile(landscape: Boolean, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
+    private fun Monitor.Configuration.Builder.applyProfileEdit(slot: DisplaySlot, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
+        val current = build()
+        if (!DisplayProfiles.isEditable(current, slot)) return
+        val updated = DisplayProfiles.stored(current, slot).toBuilder().apply(transform).build()
+        DisplayProfiles.saveProfile(this, slot, updated)
+    }
+
+    internal fun previewProfile(slot: DisplaySlot, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
         val local = _preview.value
         val state = if (local == null) repository.state.value.snapshot ?: return else null
         val config = local ?: state!!.config
-        val update = Monitor.LayoutPreview.newBuilder().setLandscape(landscape)
-            .setProfile(DisplayProfiles.stored(config, landscape).toBuilder().apply(transform))
+        val update = Monitor.LayoutPreview.newBuilder().setLandscape(slot.landscape).setScene(slot.scene)
+            .setProfile(DisplayProfiles.stored(config, slot).toBuilder().apply(transform))
         layoutGeneration++
         if (local != null) _layoutPreview.value = update.build()
         else {
@@ -423,16 +471,16 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun finishProfileEdit(landscape: Boolean, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
+    internal fun finishProfileEdit(slot: DisplaySlot, transform: Monitor.DisplayProfile.Builder.() -> Unit) {
         if (_preview.value != null) {
-            changeProfile(landscape, transform)
+            changeProfile(slot, transform)
             cancelLayoutPreview()
             return
         }
         val generation = layoutGeneration
         val clearWhenDone = { if (generation == layoutGeneration) cancelLayoutPreview() }
         enqueue(onRejected = { message -> clearWhenDone(); showError(message) }) {
-            try { repository.update { it.toBuilder().apply { applyProfileEdit(landscape, transform) }.build() } }
+            try { repository.update { it.toBuilder().apply { applyProfileEdit(slot, transform) }.build() } }
             finally { clearWhenDone() }
         }
     }
@@ -445,15 +493,24 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             pendingLayout.trySend(Monitor.LayoutPreview.getDefaultInstance())
         }
     }
-    fun copyProfile(landscape: Boolean) = change { DisplayProfiles.copyFromOther(this, landscape) }
-    fun changeProfileItem(landscape: Boolean, id: String, transform: Monitor.ItemLayout.Builder.() -> Unit) =
-        changeProfile(landscape) { DisplayProfiles.editItem(this, id, transform) }
-    fun reorderProfile(landscape: Boolean, ids: List<String>, settled: () -> Unit) {
+    internal fun copyProfile(from: DisplaySlot, to: DisplaySlot) = change {
+        DisplayProfiles.copyProfile(this, from, to)
+    }
+
+    internal fun changePanelMode(slot: DisplaySlot, mode: Monitor.PanelMode) = change {
+        DisplayProfiles.setPanelMode(this, slot, mode)
+    }
+
+    internal fun changeProfileItem(slot: DisplaySlot, id: String, transform: Monitor.ItemLayout.Builder.() -> Unit) =
+        changeProfile(slot) { DisplayProfiles.editItem(this, id, transform) }
+
+    internal fun reorderProfile(slot: DisplaySlot, ids: List<String>, settled: () -> Unit) {
         fun reorder(config: Monitor.Configuration): Monitor.Configuration {
-            val profile = DisplayProfiles.stored(config, landscape).toBuilder()
+            if (!DisplayProfiles.isEditable(config, slot)) return config
+            val profile = DisplayProfiles.stored(config, slot).toBuilder()
             DisplayProfiles.reorder(profile, ids)
             return config.toBuilder().apply {
-                if (landscape) setLandscapeProfile(profile) else setPortraitProfile(profile)
+                DisplayProfiles.saveProfile(this, slot, profile.build())
             }.build()
         }
         val local = _preview.value
@@ -468,12 +525,13 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
-    fun resetProfile(landscape: Boolean) = change {
-        val profile = DisplayProfiles.stored(defaults, landscape)
-        if (landscape) setLandscapeProfile(profile) else setPortraitProfile(profile)
+    internal fun resetProfile(slot: DisplaySlot) = change {
+        if (slot.isPanel) DisplayProfiles.clearPanel(this, slot)
+        else DisplayProfiles.saveProfile(this, slot, DisplayProfiles.stored(defaults, slot))
     }
-    fun resetProfileItem(landscape: Boolean, id: String) = change {
+    internal fun resetProfileItem(slot: DisplaySlot, id: String) = change {
         val config = build()
+        if (!DisplayProfiles.isEditable(config, slot)) return@change
         when (id) {
             "cpu" -> setCpuBarColored(defaults.cpuBarColored)
             "gpu" -> setGpuBarColored(defaults.gpuBarColored)
@@ -483,27 +541,38 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
         if (index >= 0) defaults.itemsList.firstOrNull { it.id == id }?.let { item ->
             setItems(index, getItems(index).toBuilder().setLabel(item.label).setLabelSp(item.labelSp)
                 .setValueSp(item.valueSp).setIntervalMs(item.intervalMs)
-                .setDecimals(item.decimals).setUnit(item.unit).apply {
+                .setDecimals(item.decimals).setUnit(item.unit)
+                .setFrequencyUnit(item.frequencyUnit).setFrequencyUseTilde(item.frequencyUseTilde)
+                .setLabelSeparator(item.labelSeparator).setTextWeight(item.textWeight)
+                .setValueColorsEnabled(item.valueColorsEnabled).setColorLabel(item.colorLabel)
+                .clearValueColorRules().addAllValueColorRules(item.valueColorRulesList).apply {
                     if (item.hasUnitSuffix()) setUnitSuffix(item.unitSuffix) else clearUnitSuffix()
                     if (item.hasFrequencyUnitSuffix()) setFrequencyUnitSuffix(item.frequencyUnitSuffix)
                     else clearFrequencyUnitSuffix()
                 })
         }
-        val profileDefaults = DisplayProfiles.stored(defaults, landscape)
-        val updated = DisplayProfiles.resetItem(DisplayProfiles.stored(config, landscape), profileDefaults, id)
-        if (landscape) setLandscapeProfile(updated) else setPortraitProfile(updated)
+        val profileDefaults = if (slot.isPanel) DisplayProfiles.stored(config, slot.landscape)
+            else DisplayProfiles.stored(defaults, slot)
+        val updated = DisplayProfiles.resetItem(DisplayProfiles.stored(config, slot), profileDefaults, id)
+        DisplayProfiles.saveProfile(this, slot, updated)
     }
 
     fun restoreMonitorConfig() {
         val observed = state.value.snapshot
         enqueue { repository.restoreConfig(observed) }
     }
-    fun restartSystemUi() {
-        if (_reloadingMonitor.value || _restartingSystemUi.value) return
+    fun restartSystemUi(onlyIfRequired: Boolean = false) {
+        if (_reloadingMonitor.value || _systemUiModule.value.reloading || _restartingSystemUi.value) return
         _restartingSystemUi.value = true
-        val previousPid = _systemUiModule.value.pid
         viewModelScope.launch {
             try {
+                if (onlyIfRequired) {
+                    refreshSystemUiModule()
+                    if ((!_systemUiModule.value.restartSuggested && _reloadRecovery.value == null) ||
+                        _systemUiModule.value.reloading || !connection.value.connected
+                    ) return@launch
+                }
+                val previousPid = _systemUiModule.value.pid
                 val restarted = withContext(Dispatchers.IO) {
                     RootBackendManager.connect(getApplication(), false).restartSystemUi()
                 }
@@ -544,7 +613,7 @@ class MonitorViewModel(application: Application) : AndroidViewModel(application)
                     val resolver = getApplication<Application>().contentResolver
                     val bytes = resolver.openInputStream(uri)?.use { it.readNBytes(MAX_BACKUP_BYTES + 1) }
                         ?: throw IOException("无法读取备份")
-                    if (bytes.size > MAX_BACKUP_BYTES) throw IOException("备份超过 128 KiB 限制")
+                    if (bytes.size > MAX_BACKUP_BYTES) throw IOException("备份超过 192 KiB")
                     AppBackup.decode(bytes.toString(Charsets.UTF_8))
                 }
                 _backupDialog.value = BackupDialogState(BackupAction.IMPORT, backup)

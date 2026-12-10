@@ -98,10 +98,10 @@ import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.stari.monitor.next.data.ConnectionStatus
 import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
-import io.stari.monitor.next.diagnostics.isReloadBackendReady
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.layout.customTextColor
 import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.DisplaySlot
 import io.stari.monitor.next.systemui.AppPreviewStrip
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -213,6 +213,7 @@ private fun MonitorApplication(
     }
     val preview by model.preview.collectAsStateWithLifecycle()
     val layoutPreview by model.layoutPreview.collectAsStateWithLifecycle()
+    val editedSlot by model.editedDisplaySlot.collectAsStateWithLifecycle()
     var previewCharging by rememberSaveable { mutableStateOf(false) }
     val savedConfig by remember(state) {
         derivedStateOf(structuralEqualityPolicy()) { state.value.snapshot?.config }
@@ -222,19 +223,20 @@ private fun MonitorApplication(
     }
     val config = preview ?: savedConfig
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val stripConfig = preview?.takeIf { it.enabled && (if (landscape) it.showLandscape else it.showPortrait) }
-    val stripProfile = remember(stripConfig, layoutPreview, landscape, previewCharging) {
-        stripConfig?.let { config ->
-            val profile = layoutPreview?.takeIf { it.landscape == landscape }?.profile
-                ?: DisplayProfiles.stored(config, landscape)
-            DisplayProfiles.resolveCharging(config, profile, previewCharging)
-                .takeIf { DisplayProfiles.hasVisibleItems(config, it) }
-        }
-    }
     val simulating = preview != null
     val initialPage = remember { if (options.rememberPage) preferences.getInt("last_page", 0).coerceIn(0, AppTabs.lastIndex) else 0 }
     val pager = rememberPagerState(initialPage = initialPage) { AppTabs.size }
     val tab = pager.settledPage
+    val previewSlot = if (tab == 1) editedSlot ?: DisplaySlot(landscape) else DisplaySlot(landscape)
+    val stripConfig = preview?.takeIf { it.enabled && (if (previewSlot.landscape) it.showLandscape else it.showPortrait) }
+    val stripProfile = remember(stripConfig, layoutPreview, previewSlot, previewCharging) {
+        stripConfig?.takeUnless { DisplayProfiles.panel(it, previewSlot).mode == Monitor.PanelMode.HIDDEN }?.let { config ->
+            val profile = layoutPreview?.takeIf { it.hasProfile() && previewSlot.matches(it) }?.profile
+                ?: DisplayProfiles.stored(config, previewSlot)
+            DisplayProfiles.resolveCharging(config, profile, previewCharging)
+                .takeIf { DisplayProfiles.hasVisibleItems(config, it) }
+        }
+    }
     val backStack = rememberSaveable(saver = listSaver(
         save = { stack -> stack.map { (it as AppRoute).name } },
         restore = { saved ->
@@ -256,19 +258,16 @@ private fun MonitorApplication(
         showingSnackbar && options.uiStyle == AppUiStyle.MIUIX,
         MiuixTheme.colorScheme.surface,
     )
-    var restartSystemUi by rememberSaveable { mutableStateOf(false) }
+    var restartConfirmation by rememberSaveable { mutableStateOf<SystemUiRestart?>(null) }
     var showHomeSystemUiAction by rememberSaveable { mutableStateOf(false) }
     var pendingHomeAction by remember { mutableStateOf<HomeSystemUiAction?>(null) }
     var dismissedHomeAction by remember { mutableStateOf(HomeSystemUiAction.RESTART) }
     val reloadingMonitor by model.reloadingMonitor.collectAsStateWithLifecycle()
     val restartingSystemUi by model.restartingSystemUi.collectAsStateWithLifecycle()
     val module by model.systemUiModule.collectAsStateWithLifecycle()
-    val recoveryPid by model.reloadRecoveryPid.collectAsStateWithLifecycle()
-    val reloadBackendReady by remember(state) {
-        derivedStateOf { state.value.snapshot?.isReloadBackendReady() == true }
-    }
+    val recovery by model.reloadRecovery.collectAsStateWithLifecycle()
     val requestSystemUiRestart = {
-        if (!reloadingMonitor && !restartingSystemUi) restartSystemUi = true
+        if (!reloadingMonitor && !module.reloading && !restartingSystemUi) restartConfirmation = SystemUiRestart.MANUAL
     }
     var swipeLocks by remember { mutableIntStateOf(0) }
     val lockPageSwipe: (Boolean) -> Unit = remember { { blocked -> swipeLocks += if (blocked) 1 else -1 } }
@@ -279,16 +278,14 @@ private fun MonitorApplication(
     val homeVisible = atMain && tab == 0
     val diagnosticsVisible = backStack.lastOrNull() == AppRoute.DIAGNOSTICS
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val observeHomeModule = homeVisible && !simulating
-    val pollModule = diagnosticsVisible || restartingSystemUi ||
-        (observeHomeModule && (showHomeSystemUiAction || module.canReload ||
-            module.restartSuggested || module.reloading || recoveryPid != null))
-    val observeModule = pollModule || observeHomeModule
+    val pollModule = diagnosticsVisible || restartingSystemUi || (!simulating &&
+        (showHomeSystemUiAction || module.canReload || module.restartSuggested || module.reloading ||
+            reloadingMonitor || recovery != null))
     var moduleRefresh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(lifecycle, observeModule, pollModule, reloadingMonitor, moduleRefresh, connection.connected) {
-        if (observeModule && !reloadingMonitor) {
+    LaunchedEffect(lifecycle, simulating, pollModule, moduleRefresh, connection.connected) {
+        if (!simulating || pollModule) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                model.observeSystemUiModule(pollModule)
+                model.observeSystemUiModule(pollModule, autoReload = !simulating)
             }
         }
     }
@@ -337,13 +334,16 @@ private fun MonitorApplication(
     val appTitle = androidx.compose.ui.res.stringResource(io.stari.monitor.next.R.string.app_name)
     val material = options.uiStyle == AppUiStyle.MATERIAL
     val background = if (material) MaterialTheme.colorScheme.background else MiuixTheme.colorScheme.surface
-    Box(Modifier.fillMaxSize().background(background)
-        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-        Column(Modifier.fillMaxSize()) {
+    val onBackground = if (material) MaterialTheme.colorScheme.onBackground else MiuixTheme.colorScheme.onBackground
+    val stripTint = stripConfig?.customTextColor(dark) ?: onBackground.toArgb()
+    val horizontalInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+    val hasFreePreview = remember(stripConfig, stripProfile) {
+        stripConfig != null && stripProfile != null && DisplayProfiles.freeItems(stripConfig, stripProfile).isNotEmpty()
+    }
+    Box(Modifier.fillMaxSize().background(background)) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(horizontalInsets)) {
             if (stripConfig != null && stripProfile != null) {
-                val onBackground = if (material) MaterialTheme.colorScheme.onBackground else MiuixTheme.colorScheme.onBackground
-                val tint = stripConfig.customTextColor(dark) ?: onBackground.toArgb()
-                AppPreviewStrip(stripConfig, stripProfile, tint, simulated, Modifier.windowInsetsPadding(topInsets).fillMaxWidth())
+                AppPreviewStrip(stripConfig, stripProfile, stripTint, dark, simulated, Modifier.windowInsetsPadding(topInsets).fillMaxWidth())
             }
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()
                 .then(if (hasPreviewStrip) Modifier.consumeWindowInsets(topInsets) else Modifier)) {
@@ -451,8 +451,7 @@ private fun MonitorApplication(
                                                     )
                                                     page == 0 -> Dashboard(
                                                         config, state, connection, homeVisible, simulated,
-                                                        module = module, reloadNeedsRecovery = recoveryPid != null,
-                                                        backendReady = reloadBackendReady,
+                                                        module = module, reloadNeedsRecovery = recovery != null,
                                                         reloading = reloadingMonitor || module.reloading, restarting = restartingSystemUi,
                                                         previewShowing = preview?.let { stripProfile != null },
                                                         onOpenSystemUiAction = { showHomeSystemUiAction = true },
@@ -533,8 +532,9 @@ private fun MonitorApplication(
                                             val incidentAt by model.incidentAt.collectAsStateWithLifecycle()
                                             DiagnosticsPage(
                                                 snapshot = rememberDiagnosticSnapshot(state.value, connection, simulating),
-                                                module = module, reloading = reloadingMonitor, restarting = restartingSystemUi,
-                                                reloadNeedsRecovery = recoveryPid != null,
+                                                module = module, reloading = reloadingMonitor || module.reloading,
+                                                restarting = restartingSystemUi,
+                                                reloadNeedsRecovery = recovery != null,
                                                 readingsExpanded = diagnosticReadingsExpanded,
                                                 onReadingsExpanded = { diagnosticReadingsExpanded = it },
                                                 loadFpsSummary = model::loadFpsSummary,
@@ -550,8 +550,7 @@ private fun MonitorApplication(
                                                 onExport = { model.diagnostics(share = false) },
                                                 onShare = { model.diagnostics(share = true) },
                                                 onOpenFeedback = ::openFeedback,
-                                                onReload = model::reloadMonitor,
-                                                onRestartSystemUi = requestSystemUiRestart,
+                                                onRestartSystemUi = { restartConfirmation = SystemUiRestart.RECOVERY },
                                                 onUseAutomaticFps = { model.change { clearFpsSource() } },
                                                 onRefresh = {
                                                     moduleRefresh++
@@ -568,27 +567,31 @@ private fun MonitorApplication(
                 }
             }
         }
+        if (hasFreePreview && stripConfig != null && stripProfile != null) {
+            AppPreviewStrip(stripConfig, stripProfile, stripTint, dark, simulated, Modifier.fillMaxWidth(), freePositioned = true)
+        }
         OperationSnackbarHost(
             model.operationMessages,
             bottomBarHeight = if (atMain && !useRail) bottomBarHeight else 0,
             backdrop = snackbarBackdrop,
             onVisibilityChanged = { showingSnackbar = it },
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).windowInsetsPadding(horizontalInsets),
         )
     }
     WindowDialog(
-        show = restartSystemUi,
+        show = restartConfirmation != null,
         title = "重启 SystemUI",
-        onDismissRequest = { restartSystemUi = false },
+        summary = "状态栏和导航栏会短暂消失。",
+        onDismissRequest = { restartConfirmation = null },
         confirmText = "重启",
         onConfirm = {
-            restartSystemUi = false
-            model.restartSystemUi()
+            restartConfirmation?.let { model.restartSystemUi(onlyIfRequired = it == SystemUiRestart.RECOVERY) }
+            restartConfirmation = null
         },
     )
     val homeAction = homeSystemUiAction(
-        simulating, connection.connected, module, recoveryPid != null,
-        reloadBackendReady, reloadingMonitor, restartingSystemUi,
+        simulating, connection.connected, module, recovery != null,
+        reloadingMonitor, restartingSystemUi,
     )
     LaunchedEffect(pendingHomeAction) {
         val requestedAction = pendingHomeAction ?: return@LaunchedEffect
@@ -599,20 +602,14 @@ private fun MonitorApplication(
                 simulating = model.preview.value != null,
                 rootConnected = model.connection.value.connected,
                 module = model.systemUiModule.value,
-                reloadNeedsRecovery = model.reloadRecoveryPid.value != null,
-                backendReady = model.state.value.snapshot?.isReloadBackendReady() == true,
+                reloadNeedsRecovery = model.reloadRecovery.value != null,
                 reloading = model.reloadingMonitor.value,
                 restarting = model.restartingSystemUi.value,
             )
             if (requestedAction != currentAction) return@LaunchedEffect
             dismissedHomeAction = requestedAction
             showHomeSystemUiAction = false
-            when (currentAction) {
-                HomeSystemUiAction.RELOAD -> model.reloadMonitor()
-                HomeSystemUiAction.RESTART, HomeSystemUiAction.RESTART_REQUIRED,
-                HomeSystemUiAction.RESTART_RECOVERY -> model.restartSystemUi()
-                else -> Unit
-            }
+            model.restartSystemUi()
         } finally {
             if (pendingHomeAction == requestedAction) pendingHomeAction = null
         }
@@ -630,21 +627,26 @@ private fun MonitorApplication(
         confirmText = shownHomeAction.confirmText,
         confirmEnabled = pendingHomeAction == null,
         dismissText = if (shownHomeAction.confirmText == null) "关闭" else "取消",
-        onConfirm = { if (showHomeSystemUiAction && pendingHomeAction == null) pendingHomeAction = homeAction },
+        onConfirm = {
+            if (showHomeSystemUiAction && homeAction.confirmText != null && pendingHomeAction == null) {
+                pendingHomeAction = homeAction
+            }
+        },
     )
     ReleaseUpdateDialog(
-        releaseUpdate.takeUnless { restartSystemUi || showHomeSystemUiAction },
+        releaseUpdate.takeUnless { restartConfirmation != null || showHomeSystemUiAction },
         model::dismissReleaseUpdate,
         model::showError,
     )
 }
 
+private enum class SystemUiRestart { MANUAL, RECOVERY }
+
 private enum class HomeSystemUiAction(val title: String, val summary: String, val confirmText: String? = null) {
-    RELOAD("重新加载监视器", "新版监视器将接管，SystemUI 会继续运行。", "重新加载"),
     RESTART("重启 SystemUI", "状态栏和导航栏会短暂消失。", "重启"),
     RESTART_REQUIRED("重启 SystemUI", "框架报告当前模块需要重启。状态栏和导航栏会短暂消失。", "重启"),
     RESTART_RECOVERY("重启 SystemUI", "上次重新加载未完成，可重启系统界面恢复。状态栏和导航栏会短暂消失。", "重启"),
-    WAITING_BACKEND("等待重载就绪", "Root 后端正在准备，请稍候。"),
+    WAITING_RELOAD("等待自动重载", "监视器就绪后会自动重新加载。"),
     ROOT_UNAVAILABLE("Root 未连接", "连接 Root 后可操作 SystemUI。"),
     RELOADING("正在重新加载监视器", "请等待重新加载完成。"),
     RESTARTING("正在重启 SystemUI", "请等待系统界面恢复。"),
@@ -656,7 +658,6 @@ private fun homeSystemUiAction(
     rootConnected: Boolean,
     module: SystemUiModuleStatus,
     reloadNeedsRecovery: Boolean,
-    backendReady: Boolean,
     reloading: Boolean,
     restarting: Boolean,
 ): HomeSystemUiAction = when {
@@ -666,8 +667,7 @@ private fun homeSystemUiAction(
     !rootConnected -> HomeSystemUiAction.ROOT_UNAVAILABLE
     reloadNeedsRecovery -> HomeSystemUiAction.RESTART_RECOVERY
     module.restartSuggested -> HomeSystemUiAction.RESTART_REQUIRED
-    module.canReload && !backendReady -> HomeSystemUiAction.WAITING_BACKEND
-    module.canReload -> HomeSystemUiAction.RELOAD
+    module.canReload -> HomeSystemUiAction.WAITING_RELOAD
     else -> HomeSystemUiAction.RESTART
 }
 

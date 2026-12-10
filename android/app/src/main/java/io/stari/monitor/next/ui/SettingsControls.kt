@@ -221,7 +221,7 @@ internal fun MaterialSettingsSlider(
 /** The value opens a dialog for precise edits. */
 @Composable
 internal fun SliderField(title: String, value: Float, enabled: Boolean, minimum: Float, maximum: Float,
-    decimals: Int = 0, steps: Int = (((maximum - minimum) * if (decimals == 0) 1 else 2).roundToInt() - 1).coerceIn(0, 999),
+    decimals: Int = 0, steps: Int? = null,
     suffix: String = "dp", onPreview: (Float) -> Unit, onCancel: () -> Unit,
     onChange: (Float) -> Unit) {
     var editing by remember { mutableStateOf(false) }
@@ -252,11 +252,12 @@ internal fun SliderField(title: String, value: Float, enabled: Boolean, minimum:
     }
     val sliderModifier = Modifier.fillMaxWidth().lockPageSwipe(LocalPageSwipeLock.current)
     val current = sliderValue.coerceIn(minimum, maximum)
+    val sliderSteps = steps ?: (((maximum - minimum) * if (decimals == 0) 1 else 2).roundToInt() - 1).coerceIn(0, 999)
     if (LocalAppUiStyle.current == AppUiStyle.MATERIAL) {
-        MaterialSettingsSlider(current, slide, sliderModifier, minimum..maximum, steps, enabled, finish)
+        MaterialSettingsSlider(current, slide, sliderModifier, minimum..maximum, sliderSteps, enabled, finish)
     } else {
         MiuixSlider(current, slide, sliderModifier, enabled, onValueChangeFinished = finish,
-            valueRange = minimum..maximum, steps = steps)
+            valueRange = minimum..maximum, steps = sliderSteps)
     }
     Spacer(Modifier.height(14.dp))
     val enteredValue = draft.toFloatOrNull()?.takeIf { it.isFinite() && it in minimum..maximum }

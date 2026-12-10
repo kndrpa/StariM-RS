@@ -66,7 +66,7 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 internal fun Dashboard(
     config: Monitor.Configuration, state: State<MonitorState>, connection: ConnectionStatus,
     visible: Boolean, simulated: State<Map<String, Monitor.Sample>>?,
-    module: SystemUiModuleStatus, reloadNeedsRecovery: Boolean, backendReady: Boolean, reloading: Boolean, restarting: Boolean,
+    module: SystemUiModuleStatus, reloadNeedsRecovery: Boolean, reloading: Boolean, restarting: Boolean,
     onOpenSystemUiAction: () -> Unit,
     previewShowing: Boolean? = null,
     dark: Boolean = isSystemInDarkTheme(), layout: HomeLayout = HomeLayout(),
@@ -123,7 +123,7 @@ internal fun Dashboard(
         !simulating && reloading -> DashboardStatus.RELOADING
         !simulating && restarting -> DashboardStatus.RESTARTING
         !simulating && (reloadNeedsRecovery || module.restartSuggested) -> DashboardStatus.RESTART_REQUIRED
-        !simulating && module.canReload -> DashboardStatus.RELOAD_REQUIRED
+        !simulating && module.canReload -> DashboardStatus.WAITING_RELOAD
         !config.enabled -> DashboardStatus.OFF
         previewShowing == true -> DashboardStatus.PREVIEW
         previewShowing == false -> DashboardStatus.HIDDEN
@@ -133,7 +133,6 @@ internal fun Dashboard(
         else -> DashboardStatus.WAITING_CONNECTION
     }
     val actionLabel = when (status) {
-        DashboardStatus.RELOAD_REQUIRED, DashboardStatus.RELOADING -> "重新加载"
         DashboardStatus.RESTART_REQUIRED, DashboardStatus.RESTARTING -> "重启 SystemUI"
         else -> null
     }
@@ -162,8 +161,7 @@ internal fun Dashboard(
                     dark = dark,
                     compact = compact,
                     actionLabel = actionLabel,
-                    actionEnabled = connection.connected && (status == DashboardStatus.RESTART_REQUIRED ||
-                        (status == DashboardStatus.RELOAD_REQUIRED && backendReady)),
+                    actionEnabled = connection.connected && status == DashboardStatus.RESTART_REQUIRED,
                     onOpenAction = onOpenSystemUiAction,
                     modifier = Modifier.weight(2f).height(statusHeight),
                 )
@@ -232,7 +230,7 @@ private enum class DashboardStatus(val title: String) {
     HIDDEN("未显示"),
     WAITING_HOST("等待 SystemUI"),
     WAITING_CONNECTION("等待连接"),
-    RELOAD_REQUIRED("待重新加载"),
+    WAITING_RELOAD("等待自动重载"),
     RELOADING("正在重载"),
     RESTART_REQUIRED("需要重启"),
     RESTARTING("正在重启"),

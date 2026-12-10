@@ -63,11 +63,11 @@ internal class AttachedStatusBar(
     }
 
     fun attach() {
-        container.addView(
-            monitor,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.LEFT),
-        )
+        // Some SystemUI root views require their own FrameLayout.LayoutParams subclass.
+        container.addView(monitor, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val params = monitor.layoutParams as FrameLayout.LayoutParams
+        params.gravity = Gravity.TOP or Gravity.LEFT
+        monitor.layoutParams = params
         registrationObserver = container.viewTreeObserver.also { it.addOnPreDrawListener(position) }
     }
 

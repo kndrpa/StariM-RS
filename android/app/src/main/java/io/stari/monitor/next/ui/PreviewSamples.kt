@@ -79,6 +79,7 @@ private fun previewSample(id: String, now: Long, power: Double, charging: Boolea
         "battery_level" -> sample.setValue(if (charging) 76.0 else 68.0).setUnit("%")
         "battery_current" -> sample.setValue(batteryCurrent()).setUnit("A")
         "battery_power" -> sample.setValue(batteryCurrent() * wave(3.84, 4.19, .11) * power).setUnit("W")
+            .setBatteryCharging(charging)
         "fps" -> sample.setValue(wave(48.0, 120.0, .77, 1.0)).setUnit("fps")
         "network" -> sample.setValue(wave(0.0, 8_000_000.0, .41)).addValues(wave(0.0, 950_000.0, .93))
     }

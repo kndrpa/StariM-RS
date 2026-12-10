@@ -1,6 +1,6 @@
 # 发行文件
 
-构建产物按 `releases/<版本>/` 保存。GitHub 仓库提供源码、构建配置、文档和许可证，GitHub Releases 提供以下三个附件。
+安装包从本仓库的 [GitHub Releases](https://github.com/kndrpa/StariM-RS/releases) 下载。每个版本提供以下三个附件。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -8,39 +8,37 @@
 | `StariM-RS-<版本>-source.zip` | 与发行提交对应的源码、构建脚本和许可 |
 | `SHA256SUMS.txt` | 上述 APK 和源码包的 SHA-256 校验值 |
 
-构建目录也保存 `manifest.json`、图标和模拟器工具，供本地核对和测试。
-
-当前发行版本为 **2.0.2**，对应标签 `v2.0.2`。
-
-## 构建发行文件
-
-在 `release.properties` 更新版本号和 `versionCode`，同步 `Cargo.toml` 的工作区版本与 `Cargo.lock`，更新 [README](../README.md) 和 [更新日志](../docs/CHANGELOG.md)，再提交对应源码。创建与实际版本一致的标签，传给构建脚本。
-
-```powershell
-$releaseInfo = ConvertFrom-StringData (Get-Content release.properties -Raw)
-$releaseTag = 'v' + $releaseInfo.versionName
-git tag -a $releaseTag -m "StariM RS $($releaseInfo.versionName)"
-./scripts/build.ps1 -Tag $releaseTag
-```
-
-验证本地构建时运行 `./scripts/build.ps1 -VerifyOnly`。未签名 APK 位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`。[构建环境](../docs/DEVELOPMENT.md#构建与验证)
-
-## 准备附件与发布
-
-构建脚本会为安装包和源码包生成 `SHA256SUMS.txt`。发布前核对标签、Git 提交、APK 版本以及附件校验值。发布说明包含升级方式和当前版本的改动。[更新日志](../docs/CHANGELOG.md)
-
-1. 推送发行提交和对应 Git 标签。标签须指向与源码 ZIP 一致的提交。
-2. 进入仓库的 **Releases**，点击 **Draft a new release**，选择该版本的标签。
-3. 上传表中列出的三个附件。RC、预览或公测选 **Set as a pre-release**。2.0.2 正式版使用标题「StariM RS 2.0.2」，发布时设为 **Latest**。
+当前发行版本为 **2.1**，对应标签 `v2.1.0`。
 
 ## 签名与校验
 
-2.0 正式版使用项目专用证书与 APK 签名方案 v3。APK 内含从 RC1 到正式版的签名沿袭，供 Android 覆盖安装时验证。后续正式版沿用正式证书和签名沿袭。发布说明中的证书 SHA-256 以 `release.properties` 为准。
+本项目从 2.0 正式版起使用专用证书与 APK 签名方案 v3，并延续 RC1 的签名沿袭。2.0 系列可覆盖升级到 2.1 并保留设置。证书 SHA-256 记录在 [release.properties](../release.properties)。
 
-在附件目录运行以下命令，输出应与 `SHA256SUMS.txt` 中对应文件的值一致。
+正式版签名私钥由本项目保管。用户可以对照公开的签名证书 SHA-256，辨别本项目发布的安装包。2.0 正式版起使用以下指纹。
+
+```text
+b28ad882c757567e977d7e17035bb9789d6d7f0a46f2dd47cb90d8b911a92ba8
+```
+
+<details>
+<summary>查看文件校验与证书信息</summary>
+
+使用 Android SDK Build Tools 中的以下命令验证 APK 签名，并查看证书指纹。输出中的 `Signer #1 certificate SHA-256 digest` 应与上方一致。RC1 的旧证书指纹保存在 `release.properties` 的 `previousSigningCertificateSha256` 中。
+
+```text
+apksigner verify --print-certs <APK文件路径>
+```
+
+需要检查下载文件是否完整时，可以在附件目录运行以下命令，并与 `SHA256SUMS.txt` 对照。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -Path *.apk, *-source.zip
 ```
 
-有 Android SDK Build Tools 时，可用 `apksigner verify --print-certs <APK文件路径>` 查看签名证书 SHA-256。签名构建可通过 `STARI_SIGNING_KEYSTORE`、`STARI_SIGNING_LINEAGE` 和 `STARI_SIGNING_PASSWORD` 配置本地签名材料。
+</details>
+
+## 从源码构建
+
+运行 `./scripts/build.ps1 -VerifyOnly` 完成构建与校验，生成的未签名 APK 位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`。GitHub Actions 也使用该命令。
+
+[构建环境与发行流程](../docs/DEVELOPMENT.md#构建与验证)

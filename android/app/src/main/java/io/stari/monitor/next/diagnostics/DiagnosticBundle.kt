@@ -265,6 +265,15 @@ object DiagnosticBundle {
         state.snapshot?.let { snapshot ->
             val combined = snapshot.toBuilder().clearSamples().clearHostReport().addAllSamples(sortedSamples).apply {
                 state.host?.let { setHostReport(it) }
+                if (snapshot.config.itemsList.any { it.labelIcon.customArgb.isNotEmpty() }) {
+                    setConfig(snapshot.config.toBuilder().apply {
+                        for ((index, item) in snapshot.config.itemsList.withIndex()) {
+                            if (item.labelIcon.customArgb.isNotEmpty()) {
+                                setItems(index, item.toBuilder().setLabelIcon(item.labelIcon.toBuilder().clearCustomArgb()))
+                            }
+                        }
+                    })
+                }
             }.build()
             archive.bytes("protocol/state.pb", combined.toByteArray())
         }
@@ -355,7 +364,7 @@ object DiagnosticBundle {
             appendLine("\n文件说明：")
             appendLine("environment.json：设备／Android／应用版本和进程信息。")
             appendLine("state.json：导出时已有的指标快照、完整数值、来源、时间和连接状态；断连时可能是旧值。")
-            appendLine("protocol/state.pb：含采样配置和宿主报告的完整协议快照。")
+            appendLine("protocol/state.pb：采样配置和宿主报告的协议快照，已去除自选标签图片。")
             appendLine("events-app.txt：本次 App 进程的最近 128 条事件与异常堆栈，无逐帧日志。")
             if (collectAppLogcat) {
                 appendLine("logcat-app.txt：Root 端没有尝试采集 Logcat 时，由应用进程尝试采集。")

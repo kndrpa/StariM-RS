@@ -39,6 +39,7 @@ class ModuleMain : XposedModule() {
     private var hostContext: Context? = null
     private var controller: HostController? = null
     @Volatile private var tint: TintBridge? = null
+    @Volatile private var panels: PanelBridge? = null
     private val latestStatusBar = AtomicReference<View>()
     private val previousHooks = mutableMapOf<Executable, HookHandle>()
 
@@ -79,12 +80,18 @@ class ModuleMain : XposedModule() {
         return handler
     }
 
-    private fun installSystemUiHooks(handler: Handler, loader: ClassLoader, previousTint: Int?) {
+    private fun installSystemUiHooks(handler: Handler, loader: ClassLoader, previousTint: Int?, previousPanels: Array<*>? = null) {
         val bridge = TintBridge(loader, previousTint)
         tint = bridge
         bridge.install(::installHook)
+        val panelBridge = PanelBridge(handler, ::installHook) { !retired }
+        panels = panelBridge
+        panelBridge.install(loader, previousPanels)
         handler.post {
-            if (!retired) controller?.let { bridge.setListener(IntConsumer(it::setTint)) }
+            if (!retired) controller?.let {
+                bridge.setListener(IntConsumer(it::setTint))
+                panelBridge.setListener(it::setPanel)
+            }
         }
         installStatusBarViewHooks(handler, loader)
         for (name in statusBarFragments) {
@@ -105,6 +112,7 @@ class ModuleMain : XposedModule() {
         }
     }
 
+    @Synchronized
     private fun installHook(method: Method, id: String, hooker: Hooker) {
         val previous = previousHooks[method]
         if (previous == null) hook(method).setId(id).intercept(hooker)
@@ -180,7 +188,7 @@ class ModuleMain : XposedModule() {
     private fun currentApplication(): Application? =
         Class.forName("android.app.ActivityThread").getDeclaredMethod("currentApplication").invoke(null) as? Application
 
-    private data class Handoff(val context: Context, val tint: Int?, val previous: HostController?)
+    private data class Handoff(val context: Context, val tint: Int?, val previous: HostController?, val panels: Array<Any?>?)
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         val handler = main ?: return false
@@ -197,8 +205,9 @@ class ModuleMain : XposedModule() {
             retired = true
             handler.removeCallbacksAndMessages(null)
             val oldTint = tint?.retire()
+            panels?.stopDispatch()
             try { old?.close() } finally { controller = null }
-            Handoff(context, oldTint, old)
+            Handoff(context, oldTint, old, panels?.snapshot())
         }
         if (Looper.myLooper() == handler.looper) retire.run()
         else if (!handler.post(retire)) return false
@@ -208,7 +217,7 @@ class ModuleMain : XposedModule() {
             val state = retire.get((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
             check(state.previous?.awaitStopped(deadline) != false) { "SystemUI monitor cleanup timed out" }
             // Objects here must be readable by the old and new module class loaders.
-            param.setSavedInstanceState(arrayOf(state.context, latestStatusBar, state.tint, lastHostRoot.get()))
+            param.setSavedInstanceState(arrayOf(state.context, latestStatusBar, state.tint, lastHostRoot.get(), state.panels))
             accepted = true
             return true
         } catch (error: InterruptedException) {
@@ -233,7 +242,7 @@ class ModuleMain : XposedModule() {
         val state = param.savedInstanceState as? Array<*>
         val app = state?.getOrNull(0) as? Context
         val previousRoot = state?.getOrNull(1) as? AtomicReference<*>
-        check(param.processName == ReloadContract.PROCESS && state?.size == 4 && app != null && previousRoot != null) {
+        check(param.processName == ReloadContract.PROCESS && state != null && state.size >= 4 && app != null && previousRoot != null) {
             "SystemUI handoff state is unavailable"
         }
         reloadToken = param.extras?.getString(ReloadContract.TOKEN, "").orEmpty()
@@ -244,10 +253,12 @@ class ModuleMain : XposedModule() {
         hooksInstalled.set(true)
         for (handle in param.oldHookHandles) previousHooks[handle.executable] = handle
         try {
-            installSystemUiHooks(handler, app.classLoader, state[2] as? Int)
+            installSystemUiHooks(handler, app.classLoader, state[2] as? Int, state.getOrNull(4) as? Array<*>)
         } finally {
-            for (handle in previousHooks.values) handle.unhook()
-            previousHooks.clear()
+            synchronized(this) {
+                for (handle in previousHooks.values) handle.unhook()
+                previousHooks.clear()
+            }
         }
         handler.post {
             initialize(app)
@@ -282,10 +293,12 @@ class ModuleMain : XposedModule() {
             val host = HostController(app, reloadToken)
             controller = host
             tint?.setListener(IntConsumer(host::setTint))
+            panels?.setListener(host::setPanel)
             host.start()
             DiagnosticLog.event("xposed-entry", "host started context=${source.packageName}")
         } catch (error: Throwable) {
             tint?.setListener(null)
+            panels?.setListener(null)
             controller?.close()
             controller = null
             Log.e(TAG, "Host initialization failed", error)

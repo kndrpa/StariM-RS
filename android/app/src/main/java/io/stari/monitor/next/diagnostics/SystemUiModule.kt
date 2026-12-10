@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 internal data class SystemUiModuleStatus(
@@ -128,32 +129,35 @@ internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
                 emit(Unit)
                 delay(3_000)
             }
-        }) { _, _ -> status(context) }.distinctUntilChanged()
+        }) { _, _ -> status(context) }
     } else {
         services.map { status(context) }.distinctUntilChanged()
     }
 
     suspend fun reload(
         context: Context,
+        pid: Int,
         token: String,
         checkBackend: () -> Boolean,
-        onRequest: (Int) -> Unit,
-    ) {
+        onRequest: () -> Unit,
+    ): Boolean {
         val result = CompletableDeferred<HotReloadResult>()
-        withContext(Dispatchers.IO) {
+        val requested = withContext(Dispatchers.IO) {
             val (status, running) = lookup(context)
-            if (!status.canReload || running == null) throw IOException("SystemUI 加载状态已变化")
-            if (!checkBackend()) throw IOException("请先连接当前版本的 Root 后端")
+            if (!status.canReload || running == null || status.pid != pid || !checkBackend()) return@withContext false
+            ensureActive()
             val extras = Bundle().apply { putString(ReloadContract.TOKEN, token) }
             running.service.hotReloadModule(running.target, extras) { _, outcome -> result.complete(outcome) }
-            onRequest(running.target.pid)
+            onRequest()
+            true
         }
+        if (!requested) return false
         val outcome = result.await()
         val error = when (outcome.status()) {
-            HotReloadResult.Status.SUCCEEDED -> return
+            HotReloadResult.Status.SUCCEEDED -> return true
+            HotReloadResult.Status.IN_PROGRESS -> return false
             HotReloadResult.Status.FAILED -> if (outcome.message() == null) "旧模块拒绝重新加载" else "框架重新加载失败"
             HotReloadResult.Status.UNSUPPORTED -> "当前框架无法热重载此目标"
-            HotReloadResult.Status.IN_PROGRESS -> "框架已有重新加载请求"
             HotReloadResult.Status.PROCESS_DIED -> "重新加载期间 SystemUI 进程退出"
         }
         DiagnosticLog.event("xposed-service", "Reload ${outcome.status()}: ${outcome.message().orEmpty()}")
@@ -164,19 +168,17 @@ internal object SystemUiModule : XposedServiceHelper.OnServiceListener {
 internal fun confirmsReload(
     backend: Monitor.State,
     host: Monitor.HostReport?,
-    session: String,
     token: String,
     requestedAt: Long,
     now: Long,
 ): Boolean {
     if (host == null || host.reloadToken != token || host.boottimeMs !in requestedAt..now ||
         host.version != "${BuildConfig.VERSION_NAME}+${BuildConfig.VERSION_CODE}" ||
-        backend.backendVersion != BuildConfig.VERSION_NAME || backend.sessionId != session ||
-        !backend.hasConfig() || !host.hasDisplay()
+        !backend.isReloadBackendReady() || !host.hasDisplay()
     ) return false
     val report = host.display
     if (report.appliedRevision != backend.revision || host.mode != backend.config.displayMode) return false
-    val display = HostDisplayState.resolve(backend.config, null, report.landscape, report.charging)
+    val display = HostDisplayState.resolve(backend.config, null, report.landscape, report.charging, report.scene)
     if (display.expectedItems != report.expectedItemsList) return false
     return if (display.hiddenReason(report.interactive) != null) {
         !host.attached && report.displayedItemsCount == 0

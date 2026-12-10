@@ -41,7 +41,7 @@ message Subscription {
 message Demand { string metric_id = 1; uint32 interval_ms = 2; }
 message ConfigChange { uint64 expected_revision = 1; Configuration config = 2; }
 // A transient, orientation-specific layout. An absent profile clears the preview.
-message LayoutPreview { uint64 revision = 1; bool landscape = 2; DisplayProfile profile = 3; }
+message LayoutPreview { uint64 revision = 1; bool landscape = 2; DisplayProfile profile = 3; PanelScene scene = 4; }
 message Response {
   uint64 id = 1;
   oneof body {
@@ -92,6 +92,7 @@ message Sample {
   bool has_frequency = 13; // CPU/GPU: valid min/max MHz
   FpsEvidence fps_evidence = 14;
   optional uint64 valid_through_boottime_ms = 15; // Backend expiry for the receiving subscription.
+  optional bool battery_charging = 16; // Present when the power reading has a known direction.
 }
 message Capability { string metric_id = 1; bool available = 2; string source = 3; string detail = 4; }
 message Failure { string code = 1; string message = 2; uint64 current_revision = 3; }
@@ -125,6 +126,16 @@ message Configuration {
   bool burn_in_shift = 31;
   optional bool battery_current_milliamps = 32; // Absent = auto, false = µA, true = mA.
   string clock_pattern = 33; // Empty uses the existing clock switches.
+  PanelLayout portrait_notifications = 34;
+  PanelLayout portrait_controls = 35;
+  PanelLayout landscape_notifications = 36;
+  PanelLayout landscape_controls = 37;
+}
+enum PanelScene { NORMAL = 0; NOTIFICATIONS = 1; CONTROLS = 2; }
+enum PanelMode { FOLLOW_NORMAL = 0; INDEPENDENT = 1; HIDDEN = 2; }
+message PanelLayout {
+  PanelMode mode = 1;
+  DisplayProfile profile = 2; // Held when switching back to following or hiding the strip.
 }
 message MonitorTextColors {
   optional uint32 light = 1; // Absent follows the SystemUI tint.
@@ -134,6 +145,7 @@ message Row {
   sint32 offset_x_dp = 1;
   float item_spacing_dp = 2;
   uint32 items_per_row = 3;
+  uint32 alignment = 4; // 0 centered, 1 left, 2 right.
 }
 message DisplayProfile {
   reserved 1;
@@ -149,6 +161,21 @@ message DisplayProfile {
   uint32 text_scale_percent = 11;
   uint32 graphics_scale_percent = 12;
   uint32 spacing_scale_percent = 13;
+  MonitorBackplate backplate = 14;
+  optional bool text_shadow = 15; // Omitted uses the display mode's default.
+  optional uint32 text_shadow_strength = 16; // 0–500; 100 preserves the default opacity and spread.
+}
+message MonitorBackplate {
+  bool enabled = 1;
+  uint32 color = 2; // ARGB; alpha is the backplate opacity.
+  uint32 width_dp = 3; // Zero fits the content plus padding.
+  uint32 height_dp = 4;
+  uint32 horizontal_padding_dp = 5;
+  uint32 vertical_padding_dp = 6;
+  uint32 corner_radius_dp = 7;
+  optional bool auto_size = 8;
+  bool custom_text_color = 9;
+  optional uint32 text_color = 10; // ARGB, retained while automatic contrast is enabled.
 }
 message ItemLayout {
   string id = 1;
@@ -166,6 +193,13 @@ message ItemLayout {
   bool charging_only = 16;
   string charging_replaces = 17; // Empty adds the item in its own slot.
   uint32 cpu_frequency_mode = 18; // 0 range, 1 maximum, 2 minimum.
+  bool hide_frequency_parentheses = 19;
+  optional bool show_text_label = 20;
+  optional bool show_icon_label = 21;
+  bool free_positioned = 22;
+  sint32 free_x_dp = 23;
+  sint32 free_y_dp = 24;
+  MonitorBackplate free_backplate = 25;
 }
 message Item {
   string id = 1;
@@ -182,6 +216,30 @@ message Item {
   // For network, this follows the automatically or manually selected B/KB/MB.
   optional string unit_suffix = 14;
   optional string frequency_unit_suffix = 15;
+  uint32 frequency_unit = 16; // 0 MHz, 1 GHz, 2 automatic.
+  bool frequency_use_tilde = 17;
+  uint32 label_separator = 18; // 0 colon, 1 space, 2 none.
+  uint32 text_weight = 19; // 0 follow overall, 1 normal, 2 bold.
+  bool value_colors_enabled = 20;
+  repeated ValueColorRule value_color_rules = 21;
+  bool color_label = 22;
+  bool hide_text_label = 23; // Used when an older layout has no show_text_label.
+  LabelIcon label_icon = 24;
+}
+message LabelIcon {
+  bool enabled = 1; // Used when an older layout has no show_icon_label.
+  uint32 size_dp = 2; // Zero uses the default size.
+  string custom_argb = 3; // Optional URL-safe Base64 for 32×32 ARGB pixels, in byte order A, R, G, B.
+}
+enum PowerDirection { ANY_DIRECTION = 0; DISCHARGING = 1; CHARGING = 2; }
+message ValueColorRule {
+  optional double minimum = 1;
+  optional double maximum = 2;
+  bool exclude_minimum = 3;
+  bool exclude_maximum = 4;
+  uint32 color = 5;
+  optional uint32 dark_color = 6;
+  PowerDirection direction = 7;
 }
 message HostReport {
   bool attached = 1;
@@ -207,6 +265,7 @@ message DisplayReport {
   repeated string expected_items = 5;
   repeated string displayed_items = 6;
   Sample displayed_fps = 7;
+  PanelScene scene = 8;
 }
 message ForegroundTask {
   uint32 task_id = 1;

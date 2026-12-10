@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use stari_protocol::wire::Configuration;
 
 const FORMAT: &str = "starim-rs-monitor";
-const MAX_BACKUP_BYTES: usize = 128 * 1024;
+const MAX_BACKUP_BYTES: usize = 192 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +23,7 @@ pub fn export_config(config: &Configuration) -> Result<String, String> {
 
 pub fn import_config(json: &str) -> Result<Configuration, String> {
     if json.len() > MAX_BACKUP_BYTES {
-        return Err("Configuration backup exceeds 128 KiB".into());
+        return Err("Configuration backup exceeds 192 KiB".into());
     }
     let mut backup: Backup<Configuration> =
         serde_json::from_str(json).map_err(|error| format!("Invalid backup: {error}"))?;

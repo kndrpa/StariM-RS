@@ -49,6 +49,8 @@ pub fn add_battery_level(config: &mut stari_protocol::wire::Configuration) {
         profile.items.push(stari_protocol::wire::ItemLayout {
             id: "battery_level".into(),
             order: previous_count as u32,
+            show_text_label: Some(true),
+            show_icon_label: Some(false),
             ..Default::default()
         });
     }
@@ -72,8 +74,19 @@ mod tests {
         c.items[0].label = "处理器".into();
         let portrait = c.portrait_profile.as_mut().unwrap();
         portrait.offset_y_dp = -17;
+        portrait.text_shadow = Some(false);
+        portrait.text_shadow_strength = Some(500);
         portrait.rows[0].item_spacing_dp = -1.5;
         portrait.items[1].offset_x_dp = -8;
+        portrait.items[1].free_positioned = true;
+        portrait.items[1].free_x_dp = -90;
+        portrait.items[1].free_y_dp = 160;
+        portrait.items[1].free_backplate = Some(stari_protocol::wire::MonitorBackplate {
+            enabled: true,
+            color: 0x80000000,
+            auto_size: Some(true),
+            ..Default::default()
+        });
         portrait.items[1].show_frequency_unit = false;
         portrait.items[1].bar_usage_gap_dp = 3.5;
         portrait.rows[0].items_per_row = 2;
@@ -84,6 +97,8 @@ mod tests {
         c.gpu_bar_colored = true;
         c.landscape_profile.as_mut().unwrap().rows[0].items_per_row = 6;
         assert_eq!(import_config(&export_config(&c).unwrap()).unwrap(), c);
+        c.portrait_profile.as_mut().unwrap().text_shadow_strength = Some(501);
+        assert!(validate_config(&c).is_err());
     }
 
     #[test]
@@ -305,6 +320,132 @@ mod tests {
             import_config(&export_config(&config).unwrap()).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn panel_layouts_and_directed_color_ranges_round_trip() {
+        use stari_protocol::wire::{PanelLayout, PanelMode, PowerDirection, ValueColorRule};
+
+        let mut config = default_config();
+        let mut controls = config.landscape_profile.clone().unwrap();
+        controls.offset_y_dp = 72;
+        controls.rows[0].alignment = 2;
+        controls
+            .items
+            .iter_mut()
+            .find(|item| item.id == "cpu")
+            .unwrap()
+            .hide_frequency_parentheses = true;
+        config.landscape_controls = Some(PanelLayout {
+            mode: PanelMode::Independent as i32,
+            profile: Some(controls),
+        });
+        config.portrait_notifications = Some(PanelLayout {
+            mode: PanelMode::Hidden as i32,
+            profile: None,
+        });
+        let power = config
+            .items
+            .iter_mut()
+            .find(|item| item.id == "battery_power")
+            .unwrap();
+        power.value_colors_enabled = true;
+        power.value_color_rules = vec![
+            ValueColorRule {
+                minimum: Some(8.0),
+                color: 0xffff0000,
+                dark_color: Some(0xffff6633),
+                direction: PowerDirection::Discharging as i32,
+                ..Default::default()
+            },
+            ValueColorRule {
+                minimum: Some(8.0),
+                color: 0xff00ff00,
+                direction: PowerDirection::Charging as i32,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            import_config(&export_config(&config).unwrap()).unwrap(),
+            config
+        );
+        let power = config
+            .items
+            .iter_mut()
+            .find(|item| item.id == "battery_power")
+            .unwrap();
+        power.value_color_rules[0].direction = PowerDirection::AnyDirection as i32;
+        assert!(
+            validate_config(&config)
+                .unwrap_err()
+                .contains("Overlapping")
+        );
+    }
+
+    #[test]
+    fn backplate_backup_and_size_limits() {
+        use stari_protocol::wire::MonitorBackplate;
+
+        let mut config = default_config();
+        config.portrait_profile.as_mut().unwrap().backplate = Some(MonitorBackplate {
+            enabled: true,
+            color: 0x80000000,
+            width_dp: 300,
+            height_dp: 40,
+            horizontal_padding_dp: 4,
+            vertical_padding_dp: 2,
+            corner_radius_dp: 8,
+            auto_size: Some(false),
+            custom_text_color: true,
+            text_color: Some(0xffffbb22),
+        });
+        assert_eq!(
+            import_config(&export_config(&config).unwrap()).unwrap(),
+            config
+        );
+        config
+            .portrait_profile
+            .as_mut()
+            .unwrap()
+            .backplate
+            .as_mut()
+            .unwrap()
+            .width_dp = 2001;
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn custom_icons_for_all_metrics_fit_in_a_layout_backup() {
+        use stari_protocol::wire::{LabelIcon, PanelLayout, PanelMode};
+
+        let mut config = default_config();
+        let pixels = "_".repeat(5461) + "w==";
+        for item in &mut config.items {
+            item.hide_text_label = true;
+            item.label_icon = Some(LabelIcon {
+                enabled: true,
+                size_dp: 40,
+                custom_argb: pixels.clone(),
+            });
+        }
+        let panel = PanelLayout {
+            mode: PanelMode::Independent as i32,
+            profile: config.landscape_profile.clone().map(|mut profile| {
+                profile.items[0].show_text_label = Some(false);
+                profile.items[0].show_icon_label = Some(true);
+                profile
+            }),
+        };
+        config.portrait_controls = Some(panel.clone());
+        config.portrait_notifications = Some(panel.clone());
+        config.landscape_controls = Some(panel.clone());
+        config.landscape_notifications = Some(panel);
+        let backup = export_config(&config).unwrap();
+        assert_eq!(import_config(&backup).unwrap(), config);
+
+        let icon = config.items[0].label_icon.as_mut().unwrap();
+        icon.custom_argb.replace_range(..1, "é");
+        assert!(validate_config(&config).is_err());
     }
 
     #[test]

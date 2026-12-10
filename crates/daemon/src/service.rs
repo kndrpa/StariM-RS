@@ -549,6 +549,9 @@ async fn handle(key: u64, request: w::Request, shared: &Shared) -> w::Response {
             let mut service = shared.lock().await;
             let current = service.users.get_mut(&user).unwrap();
             if let Some(profile) = &preview.profile {
+                if w::PanelScene::try_from(preview.scene).is_err() {
+                    return failure(id, "VALIDATION", "Unknown panel scene", current.revision);
+                }
                 if preview.revision != current.revision {
                     return failure(id, "REVISION_CONFLICT", "Layout changed", current.revision);
                 }

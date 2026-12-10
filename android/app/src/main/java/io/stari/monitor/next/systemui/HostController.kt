@@ -14,8 +14,12 @@ import android.util.Log
 import android.view.Display
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.core.view.doOnAttach
 import io.stari.monitor.next.BuildConfig
 import io.stari.monitor.next.diagnostics.DiagnosticLog
+import io.stari.monitor.next.layout.DisplayProfiles
+import io.stari.monitor.next.layout.DisplaySlot
 import io.stari.monitor.next.layout.customTextColor
 import io.stari.monitor.next.protocol.Monitor
 import io.stari.monitor.next.root.IRootBackend
@@ -46,7 +50,12 @@ internal class HostController(private val context: Context, private val reloadTo
     private var fpsCaptureDeadline = 0L
 
     private var monitor: MonitorStrip? = null
+    private var freeMonitor: MonitorStrip? = null
+    private var freeOverlay: AttachedOverlay? = null
     private var statusBarRoot: View? = null
+    private var panelScene = Monitor.PanelScene.NORMAL
+    private var panelRoot: View? = null
+    private var panelMountFailed = false
     private var statusBar: AttachedStatusBar? = null
     private var overlay: AttachedOverlay? = null
     private var changingWindow = false
@@ -71,15 +80,16 @@ internal class HostController(private val context: Context, private val reloadTo
         override fun run() {
             val view = monitor ?: return
             if (closed || !view.isAttachedToWindow) return
-            view.update(samples, connected)
+            updateMonitors()
             val now = SystemClock.elapsedRealtime()
-            val visible = view.isShown && view.alpha > 0
-            if (hostReport.hasDisplay() && visible != (hostReport.display.displayedItemsCount > 0)) {
+            val visibleCount = visibleMonitor(view)?.displayedItems().orEmpty().size +
+                visibleMonitor(freeMonitor)?.displayedItems().orEmpty().size
+            if (hostReport.hasDisplay() && visibleCount != hostReport.display.displayedItemsCount) {
                 report(hostReport.attached, hostReport.mode, hostReport.detail)
             }
             if (connected && localFpsRequested() && now - lastTimelineReport >= 5_000) {
                 lastTimelineReport = now
-                val actual = view.takeIf { it.isShown && it.alpha > 0 }?.displayedFps()
+                val actual = displayedFps()
                 val reported = hostReport.display.takeIf { it.hasDisplayedFps() }?.displayedFps
                 if (actual != reported) setHostReport(hostReport.toBuilder().setBoottimeMs(now))
             }
@@ -90,8 +100,22 @@ internal class HostController(private val context: Context, private val reloadTo
         override fun onViewAttachedToWindow(view: View) = reconcile()
 
         override fun onViewDetachedFromWindow(view: View) {
-            if (statusBar != null) detach()
+            if (statusBar != null && layout?.slot?.isPanel != true) detach()
             main.post(::reconcile)
+        }
+    }
+    private val panelListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) {
+            panelMountFailed = false
+            resolveLayout()
+            reconcile()
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            main.post {
+                resolveLayout()
+                reconcile()
+            }
         }
     }
     private val monitorListener = object : View.OnAttachStateChangeListener {
@@ -116,6 +140,7 @@ internal class HostController(private val context: Context, private val reloadTo
                 }
                 Intent.ACTION_CONFIGURATION_CHANGED -> {
                     landscape = isLandscape()
+                    panelMountFailed = false
                     resolveLayout()
                     resetRetry()
                 }
@@ -151,7 +176,7 @@ internal class HostController(private val context: Context, private val reloadTo
         }
         if (closed || statusBarRoot === root) return
         statusBarRoot?.removeOnAttachStateChangeListener(statusListener)
-        if (statusBar != null) detach()
+        if (statusBar != null && layout?.slot?.isPanel != true) detach()
         statusBarRoot = root
         root?.addOnAttachStateChangeListener(statusListener)
         resetRetry()
@@ -159,6 +184,18 @@ internal class HostController(private val context: Context, private val reloadTo
     }
 
     fun getReloadStatusBarRoot(): View? = statusBarRoot
+
+    fun setPanel(scene: Monitor.PanelScene, root: View?) {
+        if (closed || (panelScene == scene && panelRoot === root)) return
+        panelRoot?.removeOnAttachStateChangeListener(panelListener)
+        panelScene = scene
+        panelRoot = root
+        panelMountFailed = false
+        panelRoot?.addOnAttachStateChangeListener(panelListener)
+        resetRetry()
+        resolveLayout()
+        reconcile()
+    }
 
     fun setTint(color: Int) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -211,7 +248,7 @@ internal class HostController(private val context: Context, private val reloadTo
             acceptSample(sample)
             if (sample.metricId == "fps") fpsProbe.updateRootPanel(sample)
         }
-        monitor?.update(samples, connected)
+        updateMonitors()
     }
 
     private fun acceptSample(sample: Monitor.Sample) {
@@ -236,8 +273,16 @@ internal class HostController(private val context: Context, private val reloadTo
     }
 
     private fun resolveLayout() {
-        layout = config?.let { HostDisplayState.resolve(it, layoutPreview, landscape, charging) }
+        layout = config?.let {
+            val slot = DisplaySlot(landscape, panelScene)
+            val hidden = DisplayProfiles.panel(it, slot.activeLayout).mode == Monitor.PanelMode.HIDDEN
+            val scene = if (hidden || panelContainer() != null) panelScene else Monitor.PanelScene.NORMAL
+            HostDisplayState.resolve(it, layoutPreview, landscape, charging, scene)
+        }
     }
+
+    private fun panelContainer(): FrameLayout? =
+        panelRoot?.let(AttachedStatusBar::container)?.takeIf { it.isAttachedToWindow && !panelMountFailed }
 
     private fun reconcile() {
         if (closed || !started || changingWindow) return
@@ -246,7 +291,7 @@ internal class HostController(private val context: Context, private val reloadTo
         if (current == null || hidden != null) {
             detach()
             updateDemand(null)
-            val stillAttached = monitor?.isAttachedToWindow == true
+            val stillAttached = hasAttachedMonitor()
             report(stillAttached, current?.mode ?: "none",
                 if (stillAttached) "监视条卸载失败" else hidden ?: "等待后端配置")
             return
@@ -259,22 +304,91 @@ internal class HostController(private val context: Context, private val reloadTo
         view.configure(current.configuration, current.renderedProfile)
         applyTint()
         val offsetPx = (current.renderedProfile.offsetYDp * view.resources.displayMetrics.density).roundToInt()
-        val detail = if (current.mode == "status_bar") attachStatusBar(view, offsetPx) else attachOverlay(view, offsetPx)
-        val attached = view.isAttachedToWindow && if (current.mode == "status_bar") statusBar != null else overlay != null
+        val panel = if (current.slot.isPanel) panelContainer() else null
+        val mountedInView = panel != null || current.mode == "status_bar"
+        val detail = if (mountedInView) attachStatusBar(view, offsetPx, panel) else attachOverlay(view, offsetPx)
+        val attached = view.isAttachedToWindow && if (mountedInView) statusBar != null else overlay != null
+        if (panel != null && !attached && retryPending) {
+            panelMountFailed = true
+            resetRetry()
+            resolveLayout()
+            reconcile()
+            return
+        }
+        val freeUnavailable = if (attached &&
+            DisplayProfiles.freeItems(current.configuration, current.renderedProfile).isNotEmpty()
+        ) {
+            !attachFreeItems(current)
+        } else {
+            closeFreeItems()
+            false
+        }
         samples["fps"]?.takeUnless(::matchesCurrentForeground)?.let { samples.remove("fps") }
-        view.update(samples, connected)
+        updateMonitors()
         updateDemand(current.subscription.takeIf { attached })
-        report(attached, current.mode, detail)
+        val described = when {
+            panel != null -> "${current.slot.label} · $detail"
+            panelScene != Monitor.PanelScene.NORMAL ->
+                "${DisplaySlot(landscape, panelScene).label}的容器不可用，使用普通布局 · $detail"
+            else -> detail
+        }
+        report(attached, current.mode, if (freeUnavailable) "$described · 自由移动项目挂载失败" else described)
     }
 
-    private fun attachStatusBar(view: MonitorStrip, offsetPx: Int): String {
-        val anchor = statusBarRoot?.let(AttachedStatusBar::anchor)
-        val container = anchor?.let(AttachedStatusBar::container)
+    private fun attachFreeItems(state: HostDisplayState): Boolean {
+        val manager = windows ?: return false
+        val view = freeMonitor ?: MonitorStrip(context, freePositioned = true).also { freeMonitor = it }
+        view.configure(state.configuration, state.renderedProfile)
+        view.setHostAlpha(1f)
+        applyTint()
+        if (freeOverlay != null && view.parent != null) return true
+        return try {
+            freeOverlay = AttachedOverlay.attach(manager, view, 0, freeItems = true)
+            view.doOnAttach { main.post(::reconcile) }
+            true
+        } catch (error: RuntimeException) {
+            Log.w("StariNext", "Free monitor items mount failed", error)
+            false
+        }
+    }
+
+    private fun closeFreeItems() {
+        try {
+            freeOverlay?.close()
+        } catch (error: RuntimeException) {
+            if (freeMonitor?.parent != null) {
+                freeMonitor?.setHostAlpha(0f)
+                Log.w("StariNext", "Removing free monitor items failed", error)
+                return
+            }
+        }
+        freeOverlay = null
+        freeMonitor = null
+    }
+
+    private fun updateMonitors() {
+        monitor?.update(samples, connected)
+        freeMonitor?.update(samples, connected)
+    }
+
+    private fun displayedFps(): Monitor.Sample? =
+        visibleMonitor(monitor)?.displayedFps() ?: visibleMonitor(freeMonitor)?.displayedFps()
+
+    private fun visibleMonitor(view: MonitorStrip?): MonitorStrip? =
+        view?.takeIf { it.isAttachedToWindow && it.isShown && it.alpha > 0 }
+
+    private fun hasAttachedMonitor(): Boolean =
+        monitor?.parent != null || monitor?.isAttachedToWindow == true ||
+            freeMonitor?.parent != null || freeMonitor?.isAttachedToWindow == true
+
+    private fun attachStatusBar(view: MonitorStrip, offsetPx: Int, panel: FrameLayout?): String {
+        val anchor = panel ?: statusBarRoot?.let(AttachedStatusBar::anchor)
+        val container = panel ?: anchor?.let(AttachedStatusBar::container)
         if (anchor == null || container == null || !anchor.isAttachedToWindow) {
             detach()
             return "等待可用的状态栏容器"
         }
-        return changeWindow("状态栏") {
+        return changeWindow(if (panel == null) "状态栏" else "下拉面板") {
             if (statusBar?.matches(anchor, container) != true) {
                 detach()
                 check(view.parent == null) { "旧监视条窗口仍挂载" }
@@ -283,7 +397,7 @@ internal class HostController(private val context: Context, private val reloadTo
                 surface.attach()
             }
             statusBar?.positionAt(offsetPx)
-            "已挂载到状态栏，多行内容受状态栏高度限制"
+            if (panel == null) "已挂载到状态栏，多行内容受状态栏高度限制" else "已挂载到面板"
         }
     }
 
@@ -322,6 +436,7 @@ internal class HostController(private val context: Context, private val reloadTo
         val wasChanging = changingWindow
         changingWindow = true
         try {
+            closeFreeItems()
             statusBar?.close()
             statusBar = null
             overlay?.close()
@@ -378,7 +493,7 @@ internal class HostController(private val context: Context, private val reloadTo
                         MetricFormat.quality(it, 1000, SystemClock.elapsedRealtime()) == Monitor.Quality.VALID
                 }
                 if (continuing != null) samples["fps"] = continuing else samples.remove("fps")
-                if (previous != continuing) monitor?.update(samples, connected)
+                if (previous != continuing) updateMonitors()
             }
         }
         setHostReport(hostReport.toBuilder().setForeground(reading.foreground)
@@ -418,11 +533,14 @@ internal class HostController(private val context: Context, private val reloadTo
 
     private fun report(attached: Boolean, mode: String, detail: String) {
         val signature = attached.toString() + "|" + mode + "|" + detail
-        val visibleStrip = monitor?.takeIf { attached && it.isShown && it.alpha > 0 }
+        val visibleStrip = visibleMonitor(monitor).takeIf { attached }
+        val visibleFree = visibleMonitor(freeMonitor).takeIf { attached }
         val display = Monitor.DisplayReport.newBuilder().setAppliedRevision(configRevision)
             .setCharging(charging).setInteractive(power?.isInteractive != false).setLandscape(landscape)
+            .setScene(layout?.slot?.scene ?: Monitor.PanelScene.NORMAL)
             .addAllExpectedItems(layout?.expectedItems.orEmpty())
-            .addAllDisplayedItems(visibleStrip?.displayedItems().orEmpty()).build()
+            .addAllDisplayedItems(visibleStrip?.displayedItems().orEmpty())
+            .addAllDisplayedItems(visibleFree?.displayedItems().orEmpty()).build()
         if (signature != lastReport) {
             lastReport = signature
             DiagnosticLog.event("SystemUI", "attached=" + attached + " mode=" + mode + " " + detail)
@@ -438,7 +556,7 @@ internal class HostController(private val context: Context, private val reloadTo
     }
 
     private fun setHostReport(report: Monitor.HostReport.Builder) {
-        val actualFps = monitor?.takeIf { report.attached && it.isAttachedToWindow && it.isShown && it.alpha > 0 }?.displayedFps()
+        val actualFps = if (report.attached) displayedFps() else null
         if (report.hasDisplay()) report.setDisplay(report.display.toBuilder().clearDisplayedFps().apply {
             actualFps?.let(::setDisplayedFps)
         })
@@ -464,11 +582,11 @@ internal class HostController(private val context: Context, private val reloadTo
 
     private fun applyTint() {
         val current = config ?: return
-        val nightMode = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        monitor?.tint(
-            current.customTextColor(nightMode == Configuration.UI_MODE_NIGHT_YES) ?: systemTint,
-            shadowText = layout?.mode == "overlay",
-        )
+        val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val tint = current.customTextColor(dark) ?: systemTint
+        monitor?.tint(tint, darkTheme = dark)
+        freeMonitor?.tint(tint, darkTheme = dark)
     }
 
     private fun scheduleRetry() {
@@ -488,7 +606,7 @@ internal class HostController(private val context: Context, private val reloadTo
 
     fun detachForReload(): Boolean {
         detach()
-        return monitor?.isAttachedToWindow != true && monitor?.parent == null
+        return !hasAttachedMonitor()
     }
 
     override fun close() {
@@ -502,6 +620,8 @@ internal class HostController(private val context: Context, private val reloadTo
         main.removeCallbacksAndMessages(null)
         statusBarRoot?.removeOnAttachStateChangeListener(statusListener)
         statusBarRoot = null
+        panelRoot?.removeOnAttachStateChangeListener(panelListener)
+        panelRoot = null
         monitor?.removeOnAttachStateChangeListener(monitorListener)
         detach()
         try {

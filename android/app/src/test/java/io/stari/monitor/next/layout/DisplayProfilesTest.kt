@@ -7,6 +7,115 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DisplayProfilesTest {
+    @Test fun freePlacementAndShadowUseTheActiveSceneAndFreeItemsKeepSampling() {
+        val config = Monitor.Configuration.newBuilder().setDisplayMode("overlay")
+            .addItems(Monitor.Item.newBuilder().setId("fps"))
+            .addItems(Monitor.Item.newBuilder().setId("ram"))
+        val fps = Monitor.ItemLayout.newBuilder().setId("fps").setEnabled(true).build()
+        val ram = Monitor.ItemLayout.newBuilder().setId("ram").setEnabled(true).setOrder(1).build()
+        val normal = Monitor.DisplayProfile.newBuilder().addItems(fps).addItems(ram).build()
+        val panel = normal.toBuilder().setTextShadow(false)
+            .setItems(0, fps.toBuilder().setFreePositioned(true).setFreeXDp(-120).setFreeYDp(60)).build()
+        config.setPortraitProfile(normal)
+        val slot = DisplaySlot(false, Monitor.PanelScene.NOTIFICATIONS)
+        DisplayProfiles.saveProfile(config, slot, panel)
+        val state = config.build()
+        assertTrue(DisplayProfiles.textShadow(state, state.portraitProfile))
+        assertFalse(DisplayProfiles.textShadow(state, DisplayProfiles.stored(state, slot)))
+        assertTrue(DisplayProfiles.freeItems(state, state.portraitProfile).isEmpty())
+        assertEquals(panel.getItems(0), DisplayProfiles.freeItems(state, panel).single())
+        assertEquals(listOf(ram), DisplayProfiles.displayRows(state, panel).single())
+        assertEquals(setOf("fps", "ram"), DisplayProfiles.sampledItems(panel))
+
+        DisplayProfiles.setPanelMode(config, slot, Monitor.PanelMode.FOLLOW_NORMAL)
+        val following = config.build()
+        assertEquals(normal, DisplayProfiles.stored(following, slot))
+        assertTrue(DisplayProfiles.textShadow(following, DisplayProfiles.stored(following, slot)))
+    }
+
+    @Test fun sortingKeepsTheReturnPositionOfFreeItems() {
+        val profile = Monitor.DisplayProfile.newBuilder().addAllItems(listOf("cpu", "fps", "ram").mapIndexed { index, id ->
+            Monitor.ItemLayout.newBuilder().setId(id).setOrder(index).setFreePositioned(id == "fps").build()
+        })
+        DisplayProfiles.reorder(profile, listOf("ram", "cpu"))
+        assertEquals(listOf("ram", "fps", "cpu"), profile.itemsList.map { it.id })
+        assertTrue(profile.getItems(1).freePositioned)
+    }
+
+    @Test fun labelSwitchesAffectOnlyTheEditedLayoutUnlessThatLayoutIsFollowed() {
+        val cpu = Monitor.Item.newBuilder().setId("cpu").setLabel("CPU").build()
+        val normal = Monitor.DisplayProfile.newBuilder()
+            .addItems(Monitor.ItemLayout.newBuilder().setId("cpu").setEnabled(true))
+            .build()
+        val portrait = DisplaySlot(false)
+        val notifications = DisplaySlot(false, Monitor.PanelScene.NOTIFICATIONS)
+        val landscape = DisplaySlot(true)
+        val config = Monitor.Configuration.newBuilder().addItems(cpu)
+            .setPortraitProfile(normal).setLandscapeProfile(normal)
+        DisplayProfiles.setPanelMode(config, notifications, Monitor.PanelMode.INDEPENDENT)
+        val notificationProfile = DisplayProfiles.stored(config.build(), notifications).toBuilder()
+        DisplayProfiles.editItem(notificationProfile, "cpu") { setShowIconLabel(true).setShowTextLabel(false) }
+        DisplayProfiles.saveProfile(config, notifications, notificationProfile.build())
+
+        fun checkLabels(slot: DisplaySlot, showsIcon: Boolean, text: String?) {
+            val current = config.build()
+            val profile = DisplayProfiles.stored(current, slot)
+            val item = profile.getItems(0)
+            assertEquals(showsIcon, DisplayProfiles.showsIconLabel(cpu, item))
+            assertEquals(text, DisplayProfiles.labelText(cpu, item))
+            assertTrue(DisplayProfiles.hasVisibleItems(current, profile))
+        }
+        checkLabels(notifications, true, null)
+        checkLabels(portrait, false, "CPU:")
+        checkLabels(landscape, false, "CPU:")
+        DisplayProfiles.setPanelMode(config, notifications, Monitor.PanelMode.FOLLOW_NORMAL)
+        checkLabels(notifications, false, "CPU:")
+        DisplayProfiles.setPanelMode(config, notifications, Monitor.PanelMode.INDEPENDENT)
+        checkLabels(notifications, true, null)
+    }
+
+    @Test fun aLayoutCanOverrideAnOlderSharedLabelSetting() {
+        val cpu = Monitor.Item.newBuilder().setId("cpu").setLabel("CPU").setHideTextLabel(true)
+            .setLabelIcon(Monitor.LabelIcon.newBuilder().setEnabled(true)).build()
+        val oldLayout = Monitor.ItemLayout.newBuilder().setId("cpu").setEnabled(true).build()
+        val current = oldLayout.toBuilder().setShowIconLabel(false).setShowTextLabel(true).build()
+        assertTrue(DisplayProfiles.showsIconLabel(cpu, oldLayout))
+        assertEquals(null, DisplayProfiles.labelText(cpu, oldLayout))
+        assertFalse(DisplayProfiles.showsIconLabel(cpu, current))
+        assertEquals("CPU:", DisplayProfiles.labelText(cpu, current))
+    }
+
+    @Test fun backplateAutoSizeKeepsSavedManualDimensions() {
+        val manual = MonitorBackplates.defaults.toBuilder().setWidthDp(120).setHeightDp(32).build()
+        assertTrue(MonitorBackplates.autoSize(MonitorBackplates.defaults))
+        assertFalse(MonitorBackplates.autoSize(manual))
+        val automatic = manual.toBuilder().setAutoSize(true).build()
+        assertTrue(MonitorBackplates.autoSize(automatic))
+        assertEquals(120, automatic.widthDp)
+        assertEquals(32, automatic.heightDp)
+        assertFalse(MonitorBackplates.autoSize(automatic.toBuilder().setAutoSize(false).build()))
+    }
+
+    @Test fun backplatesRemainIndependentAcrossEditableScenesAndCopyWithTheirLayout() {
+        var config = Monitor.Configuration.newBuilder().build()
+        for ((index, slot) in DisplaySlot.editableSlots.withIndex()) {
+            val profile = Monitor.DisplayProfile.newBuilder()
+                .setBackplate(MonitorBackplates.defaults.toBuilder().setEnabled(true).setWidthDp(100 + index)).build()
+            config = config.toBuilder().also { DisplayProfiles.saveProfile(it, slot, profile) }.build()
+        }
+        for ((index, slot) in DisplaySlot.editableSlots.withIndex()) {
+            assertEquals(100 + index, DisplayProfiles.stored(config, slot).backplate.widthDp)
+        }
+        val from = DisplaySlot(false, Monitor.PanelScene.NOTIFICATIONS)
+        val to = DisplaySlot(true, Monitor.PanelScene.NOTIFICATIONS)
+        config = config.toBuilder().also { DisplayProfiles.copyProfile(it, from, to) }.build()
+        assertEquals(DisplayProfiles.stored(config, from).backplate, DisplayProfiles.stored(config, to).backplate)
+        config = config.toBuilder().also { DisplayProfiles.setPanelMode(it, from, Monitor.PanelMode.FOLLOW_NORMAL) }.build()
+        assertEquals(config.portraitProfile.backplate, DisplayProfiles.stored(config, from).backplate)
+        config = config.toBuilder().also { DisplayProfiles.setPanelMode(it, from, Monitor.PanelMode.INDEPENDENT) }.build()
+        assertEquals(101, DisplayProfiles.stored(config, from).backplate.widthDp)
+    }
+
     @Test fun visibilityMatchesLayoutForHiddenUnknownAndLabelOnlyItems() {
         val config = Monitor.Configuration.newBuilder()
             .addItems(Monitor.Item.newBuilder().setId("cpu"))
@@ -132,9 +241,13 @@ class DisplayProfilesTest {
         val config = Monitor.Configuration.newBuilder().addItems(Monitor.Item.newBuilder().setId("gpu").setIntervalMs(800))
             .setPortraitProfile(portrait).setLandscapeProfile(landscape).build()
 
-        val copyToLandscape = config.toBuilder().also { DisplayProfiles.copyFromOther(it, true) }.build()
+        val copyToLandscape = config.toBuilder().also {
+            DisplayProfiles.copyProfile(it, DisplaySlot(false), DisplaySlot(true))
+        }.build()
         assertEquals(config.toBuilder().setLandscapeProfile(portrait).build(), copyToLandscape)
-        val copyToPortrait = config.toBuilder().also { DisplayProfiles.copyFromOther(it, false) }.build()
+        val copyToPortrait = config.toBuilder().also {
+            DisplayProfiles.copyProfile(it, DisplaySlot(true), DisplaySlot(false))
+        }.build()
         assertEquals(config.toBuilder().setPortraitProfile(landscape).build(), copyToPortrait)
     }
 

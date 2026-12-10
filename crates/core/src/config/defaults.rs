@@ -41,6 +41,7 @@ pub fn default_config() -> Configuration {
                 unit: units[i].into(),
                 unit_suffix: None,
                 frequency_unit_suffix: None,
+                ..Default::default()
             })
             .collect(),
         gpu_profile: "auto".into(),
@@ -58,6 +59,7 @@ pub fn default_config() -> Configuration {
         gpu_bar_colored: true,
         portrait_profile: None,
         landscape_profile: None,
+        ..Default::default()
     };
     let order = [
         "cpu",
@@ -82,6 +84,7 @@ pub fn default_config() -> Configuration {
             offset_x_dp: 4,
             item_spacing_dp: 2.0,
             items_per_row: 13,
+            ..Default::default()
         }],
         items: order
             .iter()
@@ -102,6 +105,8 @@ pub fn default_config() -> Configuration {
                 show_bar: matches!(id, "cpu" | "gpu"),
                 show_usage: matches!(id, "cpu" | "gpu"),
                 show_frequency: matches!(id, "cpu" | "gpu"),
+                show_text_label: Some(true),
+                show_icon_label: Some(false),
                 bar_usage_gap_dp: match id {
                     "cpu" => 1.5,
                     "battery_level" => 0.0,

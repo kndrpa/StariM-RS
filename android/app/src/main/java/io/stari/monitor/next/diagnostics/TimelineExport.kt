@@ -7,6 +7,17 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+internal fun samplingLabel(operation: String) = when (operation) {
+    "basic" -> "内存与网络"
+    "hardware" -> "处理器、温度与电池"
+    "fps" -> "帧率采样线程"
+    "enable" -> "开启图层统计"
+    "list" -> "查找图层"
+    "latency" -> "读取单图层"
+    "timestats" -> "导出多图层统计"
+    else -> operation
+}
+
 internal object TimelineExport {
     const val COMPLETE = "=== Timeline complete ==="
     private val time = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
@@ -28,12 +39,21 @@ internal object TimelineExport {
         val seconds = summary.getLong("seconds")
         appendLine("详细记录 · $started · $seconds 秒$stop")
         val content = summary.getString("content")
+        if (content == "CAPTURE_PASSIVE") appendLine("日常性能 · 只记录现有采集")
+        summary.optJSONObject("costs")?.let { costs ->
+            for (key in costs.keys().asSequence().sorted()) {
+                val row = costs.getJSONObject(key)
+                val count = row.getLong("count")
+                val average = row.getLong("total_us") / count
+                appendLine("${samplingLabel(key)} · $count 次 · 平均 $average µs · 峰值 ${row.getLong("max_us")} µs · 失败 ${row.getLong("failures")} 次")
+            }
+        }
         if (content != "CAPTURE_FPS_ONLY") {
             val count = summary.getInt("hardware_count")
             val metrics = summary.getJSONArray("metrics")
-            appendLine("硬件快照 $count 条 · 有效项目 ${metricNames(List(metrics.length()) { metrics.getString(it) })}")
+            appendLine("采集快照 $count 条 · 有效项目 ${metricNames(List(metrics.length()) { metrics.getString(it) })}")
         }
-        if (content != "CAPTURE_HARDWARE_ONLY") {
+        if (content != "CAPTURE_HARDWARE_ONLY" && content != "CAPTURE_PASSIVE") {
             val count = summary.getInt("fps_count")
             val sources = summary.getJSONObject("sources")
             val keys = sources.keys().asSequence().sorted().toList()

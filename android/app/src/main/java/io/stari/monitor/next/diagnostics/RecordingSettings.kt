@@ -7,7 +7,7 @@ import io.stari.monitor.next.protocol.Monitor
 internal data class RecordingSettings(
     val detailedMinutes: Int = 6,
     val fpsSeconds: Int = 30,
-    val content: RecordingContent = RecordingContent.ALL,
+    val content: RecordingContent = RecordingContent.PASSIVE,
 ) {
     fun options(detailed: Boolean): Monitor.CaptureOptions = Monitor.CaptureOptions.newBuilder()
         .setDurationSeconds(if (detailed) detailedMinutes * 60 else fpsSeconds)
@@ -18,7 +18,7 @@ internal data class RecordingSettings(
         preferences.edit {
             putInt("detailed_minutes", detailedMinutes)
             putInt("fps_seconds", fpsSeconds)
-            putString("recording_content", content.name)
+            putString("recording_content_v2", content.name)
         }
     }
 
@@ -34,7 +34,7 @@ internal data class RecordingSettings(
                 preferences.getInt("fps_seconds", defaults.fpsSeconds)
                     .takeIf { it in fpsSecondsRange } ?: defaults.fpsSeconds,
                 RecordingContent.entries.firstOrNull {
-                    it.name == preferences.getString("recording_content", null)
+                    it.name == preferences.getString("recording_content_v2", null)
                 } ?: defaults.content,
             )
         }
@@ -42,8 +42,9 @@ internal data class RecordingSettings(
 }
 
 internal enum class RecordingContent(val label: String, val wire: Monitor.CaptureContent) {
-    ALL("硬件和帧率", Monitor.CaptureContent.CAPTURE_ALL),
-    FPS("仅帧率", Monitor.CaptureContent.CAPTURE_FPS_ONLY),
+    PASSIVE("日常性能", Monitor.CaptureContent.CAPTURE_PASSIVE),
+    ALL("硬件和多路帧率", Monitor.CaptureContent.CAPTURE_ALL),
+    FPS("多路帧率对照", Monitor.CaptureContent.CAPTURE_FPS_ONLY),
     HARDWARE("仅硬件", Monitor.CaptureContent.CAPTURE_HARDWARE_ONLY);
 
     companion object {

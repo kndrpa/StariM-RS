@@ -8,6 +8,7 @@ mod fps_capture;
 mod fps_export;
 mod timeline;
 mod timestats;
+mod timing;
 
 #[cfg(target_os = "android")]
 mod android;

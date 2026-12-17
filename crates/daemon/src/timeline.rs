@@ -313,6 +313,26 @@ fn export_recording(
     let mut previous_scene = None;
     let mut omitted_scenes = 0;
     let mut near_incident = 0;
+    let mut costs = serde_json::Map::new();
+    let mut track_cost = |key: &str, data: &Value| {
+        let Some(us) = data["duration_us"].as_u64() else {
+            return;
+        };
+        let row = costs
+            .entry(key)
+            .or_insert_with(|| json!({"count":0,"max_us":0,"total_us":0,"failures":0}));
+        row["count"] = json!(row["count"].as_u64().unwrap_or_default() + 1);
+        row["max_us"] = json!(row["max_us"].as_u64().unwrap_or_default().max(us));
+        row["total_us"] = json!(
+            row["total_us"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(us)
+        );
+        if data["failed"] == true {
+            row["failures"] = json!(row["failures"].as_u64().unwrap_or_default() + 1);
+        }
+    };
     let incident_range = incident_at.saturating_sub(60_000)..=incident_at.saturating_add(30_000);
     while (&mut input)
         .take(MAX_LINE + 1)
@@ -355,6 +375,20 @@ fn export_recording(
             match kind {
                 "recording_stopped" => {
                     stop = Some(data["reason"].as_str().unwrap_or_default().to_owned())
+                }
+                "sampling" => {
+                    if let Some(group) = data["group"].as_str() {
+                        track_cost(group, data);
+                    }
+                }
+                "layer_probe" => {
+                    if let Some(queries) = data["queries"].as_array() {
+                        for q in queries {
+                            if let Some(op) = q["operation"].as_str() {
+                                track_cost(op, q);
+                            }
+                        }
+                    }
                 }
                 "readings" => {
                     hardware_count += 1;
@@ -437,7 +471,7 @@ fn export_recording(
             "@{}",
             json!({
                 "started_wall_ms": start_wall, "seconds": seconds(end_boot), "content": content,
-                "stop": stop, "metrics": metrics, "sources": sources, "hardware_count": hardware_count,
+                "stop": stop, "costs":costs, "metrics": metrics, "sources": sources, "hardware_count": hardware_count,
                 "fps_count": fps_count, "scenes": scenes, "omitted_scenes": omitted_scenes, "near_incident": near_incident,
             })
         )?;

@@ -47,6 +47,7 @@ import io.stari.monitor.next.diagnostics.SystemUiModuleStatus
 import io.stari.monitor.next.diagnostics.displayContext
 import io.stari.monitor.next.diagnostics.displayModeName
 import io.stari.monitor.next.diagnostics.metricNames
+import io.stari.monitor.next.diagnostics.samplingLabel
 import io.stari.monitor.next.protocol.Monitor
 import java.time.Instant
 import java.time.ZoneId
@@ -116,6 +117,7 @@ internal fun DiagnosticsPage(
         connection.connected && it.fpsCaptureActive &&
             (it.fpsCaptureDeadlineBoottimeMs == 0L || it.fpsCaptureDeadlineBoottimeMs > snapshot.now)
     }
+    var showCosts by rememberSaveable { mutableStateOf(false) }
     var showStatus by rememberSaveable { mutableStateOf(false) }
     var selectedMetric by rememberSaveable { mutableStateOf<String?>(null) }
     var captureDraft by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -165,6 +167,17 @@ internal fun DiagnosticsPage(
                     }
                 }
             }
+        }
+        item("costs") {
+            PreferenceGroup {
+                arrow("采集性能", expanded = showCosts) {
+                    showCosts = !showCosts
+                    if (showCosts && connection.connected) onRefresh()
+                }
+            }
+        }
+        if (showCosts) {
+            item("costs-content") { SamplingCosts(snapshot, onRefresh) }
         }
         item("readings") {
             PreferenceGroup {
@@ -261,6 +274,35 @@ private fun DiagnosticStatusDialog(
         }
     }
 }
+
+@Composable
+private fun SamplingCosts(snapshot: DiagnosticSnapshot, refresh: () -> Unit) {
+    val costs = snapshot.backend?.samplingCostsList.orEmpty()
+    val source = when (snapshot.fps.source?.substringBefore(':')) {
+        "framework.task" -> "系统任务"
+        "surfaceflinger.latency" -> "单图层时间戳"
+        "surfaceflinger.timestats" -> "多图层统计"
+        "mtk.fpsgo" -> "联发科 FPSGO"
+        "panel" -> "屏幕节奏"
+        else -> "暂无读数"
+    }
+    Panel("最近 60 秒 · 刷新时统计") {
+        Text("帧率 · $source · ${snapshot.fps.status}")
+        if (snapshot.systemUiFps.source?.startsWith("framework.task") == true) {
+            snapshot.systemUiFps.detail?.let { Hint(it) }
+        }
+        if (costs.isEmpty()) Hint(if (snapshot.connection.connected) "暂无采集记录" else "等待 Root 连接")
+        for (cost in costs) {
+            Text(samplingLabel(cost.operation) + " · ${cost.count} 次" +
+                if (cost.failures > 0) " · 失败 ${cost.failures} 次" else "")
+            Hint("最近 ${millis(cost.lastUs)} · 平均 ${millis(cost.averageUs)} · 峰值 ${millis(cost.maxUs)} ms")
+        }
+        Hint("耗时包含等待系统返回数据的时间。展开本栏不会启动额外采集。")
+        TextButton("刷新统计", refresh, enabled = snapshot.connection.connected)
+    }
+}
+
+private fun millis(us: Long) = MetricFormat.number(us / 1000.0, 2)
 
 @Composable
 private fun DiagnosticReadings(snapshot: DiagnosticSnapshot, onOpenMetric: (String) -> Unit) {
@@ -381,6 +423,13 @@ private fun DiagnosticCaptureDialog(
                     onSelectedIndexChange = { playClick(); content = contents[it] },
                 )
             }
+            Hint(when (content) {
+                RecordingContent.PASSIVE -> "排查卡顿时选这项。只记录正在运行的采集及耗时。"
+                RecordingContent.HARDWARE -> "额外采集硬件读数，便于排查缺失或异常数据。"
+                else -> "同时采集多个帧率来源，可能影响流畅度。"
+            })
+        } else {
+            Hint("同时采集多个帧率来源。排查卡顿请用「详细记录 → 日常性能」。")
         }
     }
 }

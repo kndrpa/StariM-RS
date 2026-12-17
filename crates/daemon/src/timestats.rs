@@ -279,8 +279,21 @@ pub struct LayerDump {
     pub restarted: bool,
 }
 
-pub fn read_layers(enable: bool) -> std::io::Result<LayerDump> {
-    read_with(enable, dump)
+pub fn read_layers(
+    enable: bool,
+    costs: &mut Vec<crate::timing::Cost>,
+) -> std::io::Result<LayerDump> {
+    read_with(enable, |args| {
+        measured_dump(
+            if args == ["-enable"] {
+                "enable"
+            } else {
+                "timestats"
+            },
+            costs,
+            || dump(args),
+        )
+    })
 }
 
 fn read_with(
@@ -315,6 +328,8 @@ fn read_with(
 pub struct ActiveLayer {
     layer: Option<String>,
     listed: Option<std::time::Instant>,
+    misses: u8,
+    retry_at: Option<std::time::Instant>,
     window_only: bool,
     window: WindowTimeline,
 }
@@ -332,32 +347,74 @@ impl ActiveLayer {
         &mut self,
         package: &str,
         activity: &str,
-        allow_window: bool,
+        costs: &mut Vec<crate::timing::Cost>,
+        evidence: Option<&mut String>,
+    ) -> Option<PresentRate> {
+        let now = std::time::Instant::now();
+        if self.retry_at.is_some_and(|at| now < at) {
+            if let Some(raw) = evidence {
+                let _ = writeln!(raw, "latency: retry pending");
+            }
+            return None;
+        }
+        let rate = self.probe(package, activity, costs, evidence);
+        if rate.is_some() {
+            self.misses = 0;
+            self.retry_at = None;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= 2 {
+                self.retry_at = Some(
+                    now + std::time::Duration::from_secs(if self.misses >= 4 { 12 } else { 4 }),
+                );
+                self.listed = None;
+            }
+        }
+        rate
+    }
+
+    fn probe(
+        &mut self,
+        package: &str,
+        activity: &str,
+        costs: &mut Vec<crate::timing::Cost>,
         mut evidence: Option<&mut String>,
     ) -> Option<PresentRate> {
         let now = std::time::Instant::now();
-        let cached = self
-            .layer
-            .as_deref()
-            .filter(|layer| allow_window || is_surface(layer));
-        let refresh_seconds = if cached.is_some() { 2 } else { 4 };
+        let cached = self.layer.as_deref();
+        let refresh_seconds = if cached.is_some_and(is_surface) {
+            12
+        } else {
+            4
+        };
         if self
             .listed
             .is_some_and(|last| now.duration_since(last).as_secs() < refresh_seconds)
         {
-            if cached.is_none()
-                && let Some(raw) = evidence.as_deref_mut()
-            {
-                let _ = writeln!(raw, "latency: cached lookup has no eligible layer");
+            let Some(cached) = cached else {
+                if let Some(raw) = evidence {
+                    let _ = writeln!(raw, "latency: cached lookup has no eligible layer");
+                }
+                return None;
+            };
+            if let Some(raw) = evidence.as_deref_mut() {
+                let _ = writeln!(raw, "latency: cached layer");
             }
-            return measure_layer(
-                cached?,
+            let result = measure_layer(
+                cached,
                 self.window_only.then_some(&mut self.window),
+                costs,
                 evidence,
             );
+            if result.is_none() {
+                self.listed = None;
+            }
+            return result;
         }
         self.listed = Some(now);
-        let list = match dump_surfaceflinger(&["--list"], 256 * 1024) {
+        let list = match measured_dump("list", costs, || {
+            dump_surfaceflinger(&["--list"], 256 * 1024)
+        }) {
             Ok(list) => list,
             Err(error) => {
                 self.layer = None;
@@ -370,14 +427,10 @@ impl ActiveLayer {
         };
         let candidates = active_layers(&list, package, activity);
         if let Some(raw) = evidence.as_deref_mut() {
-            let _ = writeln!(
-                raw,
-                "latency: {} matching layers, ordinary_window_allowed={allow_window}",
-                candidates.len()
-            );
+            let _ = writeln!(raw, "latency: {} matching layers", candidates.len());
         }
         let mut surfaces = candidates.iter().copied().filter(|layer| is_surface(layer));
-        let window = if allow_window {
+        let window = if candidates.len() == 1 && !activity.is_empty() {
             candidates.iter().copied().find(|layer| !is_surface(layer))
         } else {
             None
@@ -401,6 +454,7 @@ impl ActiveLayer {
             if let Some(rate) = measure_layer(
                 layer,
                 self.window_only.then_some(&mut self.window),
+                costs,
                 evidence.as_deref_mut(),
             ) {
                 self.layer = Some(layer.to_owned());
@@ -458,9 +512,12 @@ impl WindowTimeline {
 fn measure_layer(
     layer: &str,
     window: Option<&mut WindowTimeline>,
+    costs: &mut Vec<crate::timing::Cost>,
     evidence: Option<&mut String>,
 ) -> Option<PresentRate> {
-    let output = dump_surfaceflinger(&["--latency", layer], 16 * 1024);
+    let output = measured_dump("latency", costs, || {
+        dump_surfaceflinger(&["--latency", layer], 16 * 1024)
+    });
     let now_mono = monotonic_ns()?;
     let now_boot = crate::platform::boottime_ms();
     let presents = presentation_times(output.as_deref().unwrap_or_default(), now_mono);
@@ -592,6 +649,17 @@ fn monotonic_ns() -> Option<u64> {
         }
     }
     None
+}
+
+fn measured_dump(
+    name: &'static str,
+    costs: &mut Vec<crate::timing::Cost>,
+    run: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    let (result, mut cost) = crate::timing::timed(name, run);
+    cost.failed = result.is_err();
+    costs.push(cost);
+    result
 }
 
 fn dump(args: &[&str]) -> std::io::Result<String> {

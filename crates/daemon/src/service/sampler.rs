@@ -41,8 +41,11 @@ pub struct Job {
     pub(super) foreground: Option<Foreground>,
     pub(super) capture_generation: Option<u64>,
     detail_started: Option<u64>,
+    delay_ms: u64,
+    skip_fpsgo: bool,
 }
 pub struct Finished {
+    pub(super) timing: Option<(crate::timing::Cost, u64)>,
     pub(super) user: u32,
     pub(super) inputs: SamplingInputs,
     pub(super) samples: Vec<w::Sample>,
@@ -128,6 +131,8 @@ fn worker(lane: Lane) -> WorkerStart {
                     .foreground
                     .as_ref()
                     .map(|target| target.package.as_str());
+                let start = Instant::now();
+                let start_ms = platform::boottime_ms();
                 let capture = job.capture_generation.map(|generation| {
                     let (fpsgo, panel) = collector.capture_fps(foreground);
                     (generation, FpsKernelCandidates { fpsgo, panel })
@@ -148,12 +153,29 @@ fn worker(lane: Lane) -> WorkerStart {
                     &job.inputs.gpu_profile,
                     job.inputs.power_multiplier,
                     job.inputs.battery_current_milliamps,
-                    &job.inputs.fps_source,
+                    if job.skip_fpsgo {
+                        "task"
+                    } else {
+                        &job.inputs.fps_source
+                    },
                     foreground,
                 );
                 samples.extend(shared_fps);
                 if output
                     .blocking_send(Finished {
+                        timing: Some((
+                            crate::timing::Cost {
+                                name: match lane {
+                                    Lane::Basic => "basic",
+                                    Lane::Hardware => "hardware",
+                                    Lane::Fps => "fps",
+                                },
+                                start_ms,
+                                elapsed_us: start.elapsed().as_micros() as u64,
+                                failed: false,
+                            },
+                            job.delay_ms,
+                        )),
                         user: job.user,
                         inputs: job.inputs,
                         samples,
@@ -263,6 +285,8 @@ fn due_for_lane(
                 foreground: None,
                 capture_generation,
                 detail_started: detailed_run(current, stamp),
+                delay_ms: 0,
+                skip_fpsgo: false,
             }
         })
         .collect();
@@ -321,7 +345,13 @@ pub(super) fn dispatch(service: &mut Service, worker: &Worker, pending: &mut Vec
             } else {
                 period
             };
-            period.is_some_and(|period| sample_deadline(current, id, period, now) <= now)
+            period.is_some_and(|period| {
+                let deadline = sample_deadline(current, id, period, now);
+                job.delay_ms = job
+                    .delay_ms
+                    .max(now.saturating_duration_since(deadline).as_millis() as u64);
+                deadline <= now
+            })
         });
         job.capture_generation = job
             .capture_generation
@@ -331,6 +361,16 @@ pub(super) fn dispatch(service: &mut Service, worker: &Worker, pending: &mut Vec
         }
         if job.capture_generation.is_some() || job.ids.iter().any(|id| id == "fps") {
             job.foreground = foreground_task(current, stamp);
+            job.skip_fpsgo = job.capture_generation.is_none()
+                && job.inputs.fps_source.is_empty()
+                && (host_fps(current, stamp)
+                    .is_some_and(|s| s.quality == w::Quality::Valid as i32)
+                    || current.layer_fps.as_ref().is_some_and(|(target, s)| {
+                        Some(target) == job.foreground.as_ref()
+                            && s.source == "surfaceflinger.latency"
+                            && s.quality == w::Quality::Valid as i32
+                            && !sample_expired(s, 1000, stamp)
+                    }));
         }
         let user = job.user;
         let scheduled = job.ids.clone();
@@ -357,6 +397,26 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
     };
     let stamp = platform::boottime_ms();
     let detailed = detailed_run(current, stamp).is_some_and(|id| result.detail_started == Some(id));
+    let passive = current.capture.passive(stamp);
+    if let Some((cost, delay_ms)) = result.timing {
+        current.timeline.costs.add(cost);
+        if (passive
+            || (current.capture.is_detailed()
+                && current.capture.active(stamp)
+                && if cost.name == "fps" {
+                    current.capture.generation(stamp).is_some()
+                } else {
+                    detailed
+                }))
+            && cost.start_ms >= current.capture.started()
+        {
+            service.timeline.detail(result.user, current.capture.started(), "sampling", json!({
+                "group":cost.name, "start_ms":cost.start_ms, "duration_us":cost.elapsed_us,
+                "delay_ms":delay_ms, "publish_ms":stamp,
+                "metrics":result.samples.iter().map(|s|s.metric_id.as_str()).collect::<Vec<_>>(),
+            }));
+        }
+    }
     let mut sampled_hardware = false;
     result.samples.retain(|sample| {
         if !result.inputs.matches(&sample.metric_id, &current.config) {
@@ -445,12 +505,14 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
     }
     let stamp = platform::boottime_ms();
     if !result.samples.is_empty() && current.timeline.summary_due(stamp) {
-        service
-            .timeline
-            .record(result.user, "readings", readings(current, stamp, false));
+        service.timeline.record(
+            result.user,
+            "readings",
+            readings(current, stamp, false, |_| true),
+        );
     }
-    if sampled_hardware
-        && current.capture.records_hardware(stamp)
+    if ((sampled_hardware && current.capture.records_hardware(stamp))
+        || (passive && !result.samples.is_empty()))
         && stamp >= current.timeline.next_detail
     {
         current.timeline.next_detail = stamp + 1_000;
@@ -458,7 +520,10 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
             result.user,
             current.capture.started(),
             "readings",
-            readings(current, stamp, true),
+            readings(current, stamp, true, |metric| {
+                !passive
+                    || demanded_period(service.peers.values(), result.user, metric, now).is_some()
+            }),
         );
     }
     if let Some((generation, readings)) = result.capture {
@@ -522,25 +587,32 @@ pub(super) fn publish_samples(service: &mut Service, mut result: Finished, now: 
     }
 }
 
-fn readings(current: &User, stamp: u64, detailed: bool) -> serde_json::Value {
-    let include_fps =
-        !detailed || current.capture.content() != w::CaptureContent::CaptureHardwareOnly;
+fn readings(
+    current: &User,
+    stamp: u64,
+    detailed: bool,
+    requested: impl Fn(&str) -> bool,
+) -> serde_json::Value {
+    let include_fps = requested("fps")
+        && (!detailed || current.capture.content() != w::CaptureContent::CaptureHardwareOnly);
+    let detailed_hardware = detailed && !current.capture.passive(stamp);
     let additional = current
         .timeline
         .diagnostic_samples
         .values()
-        .filter(|_| detailed);
+        .filter(|_| detailed_hardware);
     let samples: Vec<_> = current
         .samples
         .values()
         .filter(|sample| {
-            !detailed
+            !detailed_hardware
                 || !current
                     .timeline
                     .diagnostic_samples
                     .contains_key(&sample.metric_id)
         })
         .chain(additional)
+        .filter(|sample| requested(&sample.metric_id))
         .filter(|sample| include_fps || sample.metric_id != "fps")
         .map(|sample| {
             let period = current
@@ -549,7 +621,7 @@ fn readings(current: &User, stamp: u64, detailed: bool) -> serde_json::Value {
                 .iter()
                 .find(|item| item.id == sample.metric_id)
                 .map_or(stari_core::DEFAULT_INTERVAL_MS, |item| item.interval_ms);
-            let period = if detailed
+            let period = if detailed_hardware
                 && current
                     .timeline
                     .diagnostic_samples
@@ -574,6 +646,12 @@ fn readings(current: &User, stamp: u64, detailed: bool) -> serde_json::Value {
     let selected_fps = include_fps.then(|| current.samples.get("fps")).flatten();
     let fps_reason = match selected_fps {
         Some(fps)
+            if fps.quality != w::Quality::Valid as i32
+                || sample_expired(fps, fps_interval_ms(current), stamp) =>
+        {
+            "no_valid_sample"
+        }
+        Some(fps)
             if current.config.fps_source.is_empty() && fps.source.starts_with("mtk.fpsgo") =>
         {
             "auto_foreground_fpsgo"
@@ -587,7 +665,7 @@ fn readings(current: &User, stamp: u64, detailed: bool) -> serde_json::Value {
         Some(fps)
             if current.config.fps_source.is_empty() && fps.source.starts_with("framework.task") =>
         {
-            "auto_system_task_fallback"
+            "auto_system_task"
         }
         Some(_) if current.config.fps_source.is_empty() => "auto_waiting",
         Some(_) => "explicit_source",
@@ -720,6 +798,46 @@ mod tests {
         let (jobs, next) = due_for_lane(&service, deadline, 1001, Some(Lane::Hardware));
         assert!(jobs.is_empty());
         assert_eq!(next, None);
+    }
+
+    #[tokio::test]
+    async fn passive_snapshot_excludes_inactive_metrics_and_marks_missing_fps() {
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(Service::new(
+            crate::storage::Store(std::env::temp_dir().join("stari-test-passive")),
+            vec![],
+        )));
+        super::super::settings::load_user(&shared, 0).await.unwrap();
+        let mut service = shared.lock().await;
+        let user = service.users.get_mut(&0).unwrap();
+        user.capture = user
+            .capture
+            .next_run(
+                1000,
+                true,
+                w::CaptureOptions {
+                    content: w::CaptureContent::CapturePassive as i32,
+                    duration_seconds: 60,
+                },
+            )
+            .unwrap();
+        for id in ["cpu", "gpu", "fps"] {
+            user.samples.insert(
+                id.into(),
+                w::Sample {
+                    metric_id: id.into(),
+                    boottime_ms: 1100,
+                    ..Default::default()
+                },
+            );
+        }
+        let snapshot = readings(user, 1200, true, |id| id == "cpu");
+        assert_eq!(snapshot["readings"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["readings"][0]["metric"], "cpu");
+        assert_eq!(snapshot["fps_selection"], "no_current_sample");
+        assert_eq!(
+            readings(user, 1200, true, |_| true)["fps_selection"],
+            "no_valid_sample"
+        );
     }
 
     #[test]

@@ -73,6 +73,7 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
     private var callback: ITaskFpsListener? = null
     private var callbackGeneration = 0L
     private var callbackRegisteredAt = 0L
+    private var retries = 0
     private var nextRegistration = 0L
     private var callbackUnsupported: String? = null
     private var taskReading: Monitor.Sample? = null
@@ -87,6 +88,7 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
                 releaseCallback()
                 taskReading = null
                 nextRegistration = 0
+                retries = 0
             }
             val interactive = power?.isInteractive != false
             if (request.needsTask) inspectTask(interactive)
@@ -120,6 +122,7 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
                 releaseCallback()
                 taskReading = null
                 nextRegistration = 0
+                retries = 0
             }
             if (request.displayId != next.displayId || !next.needsScreen) {
                 this.screen.stop()
@@ -184,6 +187,15 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
         if (callback == null) return
 
         val reading = taskReading ?: return
+        // Keep the listener alive between attempts. A valid 0 FPS is still a callback.
+        val silence = now - maxOf(callbackRegisteredAt, lastCallbackAt)
+        if (retries < RETRY_MS.size && silence >= RETRY_MS[retries]) {
+            val attempt = ++retries
+            DiagnosticLog.event("task-fps", "retry=$attempt task=$taskId silenceMs=$silence lastCallback=$lastCallbackAt")
+            releaseCallback()
+            bind(current)
+            return
+        }
         if (reading.quality == Monitor.Quality.WARMING_UP && now - callbackRegisteredAt > CALLBACK_EXPIRY_MS) {
             taskReading = taskStatus(Monitor.Quality.UNAVAILABLE, "前台任务仍在，暂未收到系统帧率回调")
         } else if (reading.quality == Monitor.Quality.VALID && now - reading.boottimeMs > CALLBACK_EXPIRY_MS) {
@@ -206,7 +218,9 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
             callbackRegisteredAt = SystemClock.elapsedRealtime()
             lastCallbackAt = 0
             lastDelivery = 0
-            taskReading = taskStatus(Monitor.Quality.WARMING_UP, "等待前台任务的首个系统帧率回调")
+            val detail = if (retries == 0) "等待前台任务的首个系统帧率回调"
+                else "已重新注册第 ${retries} 次，等待系统帧率回调"
+            taskReading = taskStatus(Monitor.Quality.WARMING_UP, detail)
         } catch (error: RemoteException) {
             registerFailed(error)
         } catch (error: RuntimeException) {
@@ -229,8 +243,13 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
         val target = foreground ?: return
         val now = SystemClock.elapsedRealtime()
         val previous = lastCallbackAt
-        lastCallbackAt = boottimeMs
+        if (boottimeMs < previous || boottimeMs > now || now - boottimeMs > CALLBACK_EXPIRY_MS) return
         taskReading = if (fps.isFinite() && fps in 0f..1000f) {
+            if (previous == 0L) {
+                DiagnosticLog.event("task-fps", "first task=${target.taskId} retry=$retries deliveryMs=${now - boottimeMs}")
+            }
+            retries = 0
+            lastCallbackAt = boottimeMs
             taskStatus(Monitor.Quality.VALID, "Root 后端接收的前台任务帧率回调", fps.toDouble(), boottimeMs).let { sample ->
                 if (!request.capture) sample else sample.toBuilder()
                     .setFpsEvidence(
@@ -312,6 +331,7 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
         foregroundCheckedAt = 0
         taskReading = null
         nextRegistration = 0
+        retries = 0
     }
 
     override fun close() {
@@ -338,6 +358,7 @@ internal class TaskFpsProbe(context: Context, private val listener: Consumer<Rea
     companion object {
         private const val POLL_MS = 1000L
         private const val SCREEN_POLL_MS = 500L
+        private val RETRY_MS = longArrayOf(6_000, 15_000, 30_000)
         private const val CALLBACK_EXPIRY_MS = 5000L
 
         private fun describe(error: Throwable): String {

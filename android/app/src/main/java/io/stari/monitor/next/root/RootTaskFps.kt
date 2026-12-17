@@ -70,10 +70,17 @@ internal class RootTaskFps(private val context: Context) {
         lateinit var callback: Any
         @Volatile var active = false
 
+        private var first = true
+
         fun deliver(fps: Float) {
             if (!active) return
             try {
-                listener.onFps(fps, SystemClock.elapsedRealtime())
+                val stamp = SystemClock.elapsedRealtime()
+                if (first) {
+                    first = false
+                    DiagnosticLog.event("task-fps", "framework first task=$taskId at=$stamp")
+                }
+                listener.onFps(fps, stamp)
             } catch (_: RemoteException) {
                 // Binder death also releases the framework registration.
             }

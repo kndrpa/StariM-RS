@@ -99,8 +99,12 @@ impl Capture {
     }
 
     pub(crate) fn generation(&self, now: u64) -> Option<u64> {
-        (self.active(now) && self.content() != CaptureContent::CaptureHardwareOnly)
-            .then_some(self.generation)
+        (self.active(now)
+            && matches!(
+                self.content(),
+                CaptureContent::CaptureAll | CaptureContent::CaptureFpsOnly
+            ))
+        .then_some(self.generation)
     }
 
     pub(crate) fn is_detailed(&self) -> bool {
@@ -111,8 +115,17 @@ impl Capture {
         self.snapshot.content()
     }
 
+    pub(crate) fn passive(&self, now: u64) -> bool {
+        self.active(now) && self.content() == CaptureContent::CapturePassive
+    }
+
     pub(crate) fn records_hardware(&self, now: u64) -> bool {
-        self.active(now) && self.is_detailed() && self.content() != CaptureContent::CaptureFpsOnly
+        self.active(now)
+            && self.is_detailed()
+            && matches!(
+                self.content(),
+                CaptureContent::CaptureAll | CaptureContent::CaptureHardwareOnly
+            )
     }
 
     pub(crate) fn queued(&mut self, generation: u64, now: u64) {
@@ -439,6 +452,24 @@ mod tests {
         assert!(capture.due(2_000).is_some());
         assert!(!capture.start_mode(3_000, true, options(900, CaptureContent::CaptureAll)));
         assert_eq!(capture.deadline(3_000), 182_000);
+    }
+
+    #[test]
+    fn passive_capture_never_requests_additional_samples() {
+        let mut c = Capture::default();
+        assert!(c.start_mode(
+            1000,
+            true,
+            CaptureOptions {
+                duration_seconds: 60,
+                content: CaptureContent::CapturePassive as i32
+            }
+        ));
+        assert!(c.passive(1001));
+        assert!(c.due(1001).is_none());
+        assert!(c.next_sample_at(1001).is_none());
+        assert!(!c.records_hardware(1001));
+        assert!(!c.passive(61000));
     }
 
     #[test]

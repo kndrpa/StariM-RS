@@ -45,6 +45,7 @@ impl User {
 }
 #[derive(Default)]
 struct TimelineState {
+    costs: crate::timing::Costs,
     next_summary: u64,
     frequent_summaries_until: u64,
     next_detail: u64,
@@ -180,12 +181,19 @@ impl Service {
                 capabilities,
                 host_report,
                 host_fps_requested: self.fps_requested(user),
-                fps_capture_active,
+                // Older SystemUI hosts treat unknown recording modes as an all-source capture.
+                fps_capture_active: fps_capture_active
+                    && !(peer.is_some_and(|p| p.system_ui) && u.capture.passive(now)),
                 config_notice: u.config_notice.clone(),
                 config_checkpoint_available: u.config_checkpoint.is_some(),
                 fps_capture_deadline_boottime_ms: u.capture.deadline(now),
                 detailed_capture: fps_capture_active && u.capture.is_detailed(),
                 capture_content: u.capture.content() as i32,
+                sampling_costs: if peer.is_some_and(|p| p.system_ui) {
+                    Vec::new()
+                } else {
+                    u.timeline.costs.snapshot(now)
+                },
             }),
         )
     }
@@ -1028,6 +1036,7 @@ mod tests {
             publish_samples(
                 &mut service,
                 Finished {
+                    timing: None,
                     detail_started: None,
                     user: 0,
                     inputs,
@@ -1143,6 +1152,7 @@ mod tests {
         publish_samples(
             &mut service,
             Finished {
+                timing: None,
                 user: 0,
                 inputs,
                 foreground: None,
@@ -1281,6 +1291,7 @@ mod tests {
             Instant::now() - Duration::from_secs(1);
         output
             .send(Finished {
+                timing: None,
                 detail_started: None,
                 user: 0,
                 inputs: job.inputs,
@@ -1599,6 +1610,7 @@ mod tests {
             publish_samples(
                 &mut service,
                 Finished {
+                    timing: None,
                     detail_started: None,
                     user: job.user,
                     inputs: job.inputs,
@@ -1680,6 +1692,7 @@ mod tests {
             publish_samples(
                 &mut service,
                 Finished {
+                    timing: None,
                     user: 0,
                     inputs,
                     samples: vec![fps_status(
@@ -1699,6 +1712,7 @@ mod tests {
             publish_samples(
                 &mut service,
                 Finished {
+                    timing: None,
                     user: 0,
                     inputs,
                     samples: vec![w::Sample {
@@ -1747,6 +1761,34 @@ mod tests {
             Some(response::Body::HostReport(report)) if report.attached
                 && report.fps.as_ref().is_some_and(|fps| fps.quality == w::Quality::Error as i32)
         ));
+        // Passive recording must not trigger extra work on a pre-upgrade host.
+        {
+            let mut service = shared.lock().await;
+            let stamp = platform::boottime_ms();
+            let current = service.users.get_mut(&0).unwrap();
+            current.capture = current
+                .capture
+                .next_run(
+                    stamp,
+                    true,
+                    w::CaptureOptions {
+                        content: w::CaptureContent::CapturePassive as i32,
+                        duration_seconds: 60,
+                    },
+                )
+                .unwrap();
+            for (&key, peer) in &service.peers {
+                if peer.user != 0 {
+                    continue;
+                }
+                let Some(response::Body::State(state)) = service.state(0, key, 1).body else {
+                    panic!()
+                };
+                assert_eq!(state.fps_capture_active, !peer.system_ui);
+            }
+            assert!(due_jobs(&service, Instant::now()).is_empty());
+            service.users.get_mut(&0).unwrap().capture.stop(stamp + 1);
+        }
         // UID 1000 alone does not grant host rights; a vendor SystemUI can have
         // a normal application UID, including in secondary Android users.
         assert!(

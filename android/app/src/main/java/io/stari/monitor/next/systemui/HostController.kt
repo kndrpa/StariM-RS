@@ -209,7 +209,8 @@ internal class HostController(private val context: Context, private val reloadTo
 
     override fun onState(state: Monitor.State) {
         remoteFpsRequested = state.hostFpsRequested
-        fpsCaptureActive = state.fpsCaptureActive && state.captureContent != Monitor.CaptureContent.CAPTURE_HARDWARE_ONLY
+        fpsCaptureActive = state.fpsCaptureActive && (state.captureContent == Monitor.CaptureContent.CAPTURE_ALL ||
+            state.captureContent == Monitor.CaptureContent.CAPTURE_FPS_ONLY)
         fpsCaptureDeadline = state.fpsCaptureDeadlineBoottimeMs
         val sessionChanged = session != state.sessionId
         val dropPreview = layoutPreview != null && (sessionChanged || configRevision != state.revision)

@@ -210,6 +210,18 @@ impl LayerTarget {
             && self.demand == other.demand
     }
 
+    fn needs_stats(&self, user: &User, now: u64) -> bool {
+        // The selected sample is invalidated on source, lease and foreground changes.
+        // Do not keep a second copy alive after any of those transitions.
+        let automatic = matches!(&self.demand, LayerDemand::Monitor(mode) if mode.is_empty());
+        !(automatic
+            && user.samples.get("fps").is_some_and(|sample| {
+                usable_fpsgo(sample)
+                    && sample.text == self.foreground.package
+                    && !sample_expired(sample, fps_interval_ms(user), now)
+            }))
+    }
+
     fn key(&self) -> (u32, bool) {
         (
             self.user,
@@ -225,7 +237,7 @@ impl LayerTarget {
         match &self.demand {
             LayerDemand::Monitor(mode) => {
                 *mode == user.config.fps_source
-                    && uses_layers(user)
+                    && uses_layers(user, stamp)
                     && service.fps_requested(self.user)
             }
             LayerDemand::Capture { generation, .. } => {
@@ -255,16 +267,22 @@ pub(super) async fn sample_layers(shared: Shared) {
     let mut wakeup = shared.lock().await.sampler_wakeup.subscribe();
     loop {
         wakeup.borrow_and_update();
-        let (targets, period_ms) = {
+        let (targets, period_ms, task_fps_only, passive_users) = {
             let service = shared.lock().await;
             let now = platform::boottime_ms();
             let mut targets = Vec::new();
             let mut period_ms = DETAILED_LAYER_INTERVAL_MS;
+            let mut task_fps_only = false;
+            let mut passive_users = Vec::new();
             for (&id, user) in &service.users {
                 let Some(foreground) = foreground_task(user, now) else {
                     continue;
                 };
-                if uses_layers(user) && service.fps_requested(id) {
+                let fps_requested = service.fps_requested(id);
+                if user.capture.passive(now) {
+                    passive_users.push(id);
+                }
+                if fps_requested && uses_layers(user, now) {
                     period_ms = period_ms.min(
                         fps_interval_ms(user)
                             .clamp(MIN_LIVE_LAYER_INTERVAL_MS, QUICK_LAYER_INTERVAL_MS),
@@ -274,6 +292,8 @@ pub(super) async fn sample_layers(shared: Shared) {
                         foreground: foreground.clone(),
                         demand: LayerDemand::Monitor(user.config.fps_source.clone()),
                     });
+                } else if fps_requested && user.config.fps_source.is_empty() {
+                    task_fps_only = true;
                 }
                 if let Some(generation) = user.capture.generation(now) {
                     if !user.capture.is_detailed() {
@@ -289,7 +309,7 @@ pub(super) async fn sample_layers(shared: Shared) {
                     });
                 }
             }
-            (targets, period_ms)
+            (targets, period_ms, task_fps_only, passive_users)
         };
         baselines.retain(|_, (previous, _)| {
             targets
@@ -303,7 +323,16 @@ pub(super) async fn sample_layers(shared: Shared) {
         });
         if targets.is_empty() {
             last_probe = None;
-            if wakeup.changed().await.is_err() {
+            if task_fps_only {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(u64::from(QUICK_LAYER_INTERVAL_MS))) => {}
+                    changed = wakeup.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            } else if wakeup.changed().await.is_err() {
                 return;
             }
             continue;
@@ -320,16 +349,88 @@ pub(super) async fn sample_layers(shared: Shared) {
             }
             continue;
         }
-        let try_enable = !stats_enabled && now >= retry_enable;
         last_probe = Some(now);
-        let dump = if stats_enabled || try_enable {
+        // One list/latency probe per foreground, even during a concurrent capture.
+        let Ok((probes, measured, targets)) = tokio::task::spawn_blocking(move || {
+            let mut measured = HashMap::new();
+            for target in &targets {
+                measured.entry(target.user).or_insert_with(|| {
+                    let mut costs = Vec::new();
+                    let mut trace = String::new();
+                    let rate = if target.foreground.display_id.is_none_or(|id| id == 0) {
+                        let (_, probe) = active_layers.entry(target.user).or_insert_with(|| {
+                            (target.foreground.clone(), timestats::ActiveLayer::default())
+                        });
+                        let recording = passive_users.contains(&target.user)
+                            || targets.iter().any(|t| t.user == target.user && t.key().1);
+                        probe.measure(
+                            &target.foreground.package,
+                            &target.foreground.activity,
+                            &mut costs,
+                            recording.then_some(&mut trace),
+                        )
+                    } else {
+                        None
+                    };
+                    (rate, costs, trace)
+                });
+            }
+            (active_layers, measured, targets)
+        })
+        .await
+        else {
+            active_layers = HashMap::new();
+            continue;
+        };
+        active_layers = probes;
+        let mut updates = Vec::with_capacity(targets.len());
+        let mut fallback = Vec::new();
+        {
+            let mut service = shared.lock().await;
+            let stamp = platform::boottime_ms();
+            for target in targets {
+                if !target.still_needed(&service, stamp) {
+                    continue;
+                }
+                let (rate, _, trace) = &measured[&target.user];
+                if let Some(rate) = rate {
+                    baselines.remove(&target.key());
+                    let mut sample = present_sample(rate);
+                    sample.text.clone_from(&target.foreground.package);
+                    if target.key().1
+                        && let Some(evidence) = &mut sample.fps_evidence
+                    {
+                        append_latency_trace(evidence, trace);
+                    }
+                    updates.push((target, sample));
+                } else if target.needs_stats(&service.users[&target.user], stamp) {
+                    fallback.push(target);
+                } else {
+                    baselines.remove(&target.key());
+                    // The latest probe missed. Do not let a cached latency sample mask FPSGO.
+                    if let Some(user) = service.users.get_mut(&target.user) {
+                        user.layer_fps = None;
+                    }
+                }
+            }
+        }
+        let mut stats_costs = Vec::new();
+        let try_enable = !stats_enabled && now >= retry_enable;
+        let dump = if fallback.is_empty() {
+            Err(io::Error::other("No TimeStats demand"))
+        } else if stats_enabled || try_enable {
             let result = tokio::task::spawn_blocking(move || {
-                let dump = timestats::read_layers(try_enable)?;
-                Ok::<_, io::Error>((dump, platform::boottime_ms()))
+                let mut costs = Vec::new();
+                let dump = timestats::read_layers(try_enable, &mut costs)
+                    .map(|dump| (dump, platform::boottime_ms()));
+                (dump, costs)
             })
             .await
             .map_err(io::Error::other)
-            .and_then(|result| result);
+            .and_then(|(dump, costs)| {
+                stats_costs = costs;
+                dump
+            });
             stats_enabled = result.is_ok();
             if !stats_enabled {
                 retry_enable = Instant::now() + Duration::from_secs(10);
@@ -345,8 +446,7 @@ pub(super) async fn sample_layers(shared: Shared) {
             .as_ref()
             .map(|(dump, stamp)| (timestats::LayerCounters::parse(&dump.text), *stamp));
         let error_stamp = platform::boottime_ms();
-        let mut updates = Vec::with_capacity(targets.len());
-        for target in targets {
+        for target in fallback {
             let key = target.key();
             let sample = match &counters {
                 Ok((counters, stamp)) => {
@@ -381,82 +481,44 @@ pub(super) async fn sample_layers(shared: Shared) {
             };
             let mut sample = sample;
             sample.text = target.foreground.package.clone();
+            if target.key().1 {
+                let evidence = sample.fps_evidence.get_or_insert_with(|| w::FpsEvidence {
+                    window_end_boottime_ms: sample.boottime_ms,
+                    ..Default::default()
+                });
+                append_latency_trace(evidence, &measured[&target.user].2);
+            }
             updates.push((target, sample));
-        }
-        if updates
-            .iter()
-            .any(|(target, sample)| needs_present_rate(target, sample))
-        {
-            // Monitor and capture share each user's active layer lookup and timing samples.
-            let Ok((probes, revised)) = tokio::task::spawn_blocking(move || {
-                let users_needing_window: std::collections::HashSet<_> = updates
-                    .iter()
-                    .filter(|(target, sample)| {
-                        needs_present_rate(target, sample) && needs_window(sample)
-                    })
-                    .map(|(target, _)| target.user)
-                    .collect();
-                let mut measured = HashMap::new();
-                let recording_users: std::collections::HashSet<_> = updates
-                    .iter()
-                    .filter(|(target, _)| target.key().1)
-                    .map(|(target, _)| target.user)
-                    .collect();
-                for (target, sample) in &mut updates {
-                    if !needs_present_rate(target, sample) {
-                        continue;
-                    }
-                    let (replacement, trace) = measured.entry(target.user).or_insert_with(|| {
-                        let (_, probe) = active_layers.entry(target.user).or_insert_with(|| {
-                            (target.foreground.clone(), timestats::ActiveLayer::default())
-                        });
-                        let mut trace = String::new();
-                        let rate = probe.measure(
-                            &target.foreground.package,
-                            &target.foreground.activity,
-                            users_needing_window.contains(&target.user),
-                            recording_users.contains(&target.user).then_some(&mut trace),
-                        );
-                        (rate, trace)
-                    });
-                    let trace = if target.key().1 { trace.as_str() } else { "" };
-                    if let Some(rate) = replacement
-                        .as_ref()
-                        .filter(|rate| needs_window(sample) || timestats::is_surface(&rate.layer))
-                    {
-                        let mut replacement = present_sample(rate);
-                        replacement.text.clone_from(&sample.text);
-                        if let Some(evidence) = &mut replacement.fps_evidence {
-                            evidence.raw = sample
-                                .fps_evidence
-                                .as_ref()
-                                .map(|old| old.raw.as_str())
-                                .unwrap_or_default()
-                                .to_owned();
-                            append_latency_trace(evidence, trace);
-                        }
-                        *sample = replacement;
-                    } else if !trace.is_empty() {
-                        let stamp = sample.boottime_ms;
-                        let evidence = sample.fps_evidence.get_or_insert_with(|| w::FpsEvidence {
-                            window_end_boottime_ms: stamp,
-                            ..Default::default()
-                        });
-                        append_latency_trace(evidence, trace);
-                    }
-                }
-                (active_layers, updates)
-            })
-            .await
-            else {
-                active_layers = HashMap::new();
-                continue;
-            };
-            active_layers = probes;
-            updates = revised;
         }
         let mut service = shared.lock().await;
         let now = platform::boottime_ms();
+        for (id, (rate, mut costs, trace)) in measured {
+            let used_stats = updates
+                .iter()
+                .any(|(t, s)| t.user == id && s.source == "surfaceflinger.timestats");
+            if used_stats {
+                costs.extend_from_slice(&stats_costs);
+            }
+            let Some(user) = service.users.get_mut(&id) else {
+                continue;
+            };
+            for &cost in &costs {
+                user.timeline.costs.add(cost);
+            }
+            if user.capture.is_detailed()
+                && (user.capture.passive(now) || user.capture.generation(now).is_some())
+            {
+                let started = user.capture.started();
+                let data = serde_json::json!({
+                    "latency_hit":rate.is_some(), "timestats_requested":used_stats,
+                    "latency_trace":trace.trim(), "list_called":costs.iter().any(|c|c.name=="list"),
+                    "queries": costs.iter().filter(|c| c.start_ms>=started).map(|c| serde_json::json!({
+                        "operation":c.name, "start_ms":c.start_ms, "duration_us":c.elapsed_us, "failed":c.failed
+                    })).collect::<Vec<_>>()
+                });
+                service.timeline.detail(id, started, "layer_probe", data);
+            }
+        }
         for (target, sample) in updates {
             if !target.still_needed(&service, now) {
                 baselines.remove(&target.key());
@@ -488,19 +550,6 @@ fn append_latency_trace(evidence: &mut w::FpsEvidence, trace: &str) {
             .raw
             .push_str(&trace[..trace.floor_char_boundary(trace_limit)]);
     }
-}
-
-fn needs_present_rate(target: &LayerTarget, sample: &w::Sample) -> bool {
-    target.foreground.display_id.is_none_or(|id| id == 0)
-        && (needs_window(sample)
-            || sample
-                .fps_evidence
-                .as_ref()
-                .is_some_and(|evidence| !timestats::is_surface(&evidence.observed_id)))
-}
-
-fn needs_window(sample: &w::Sample) -> bool {
-    sample.quality != w::Quality::Valid as i32 || sample.value == 0.0
 }
 
 fn present_sample(rate: &timestats::PresentRate) -> w::Sample {
@@ -568,23 +617,42 @@ pub(super) fn prefer_task_fps(root: &w::Sample, task: Option<w::Sample>) -> w::S
     }
 }
 
+pub(super) fn usable_fpsgo(sample: &w::Sample) -> bool {
+    sample.source.starts_with("mtk.fpsgo:") && sample.quality == w::Quality::Valid as i32
+}
+
 pub(super) fn automatic_fps(
     layer: &w::Sample,
     task: Option<w::Sample>,
     fpsgo: &w::Sample,
 ) -> w::Sample {
+    if let Some(sample) = task
+        .as_ref()
+        .filter(|sample| sample.quality == w::Quality::Valid as i32)
+    {
+        return sample.clone();
+    }
+    if layer.source != "surfaceflinger.latency" && usable_fpsgo(fpsgo) {
+        return fpsgo.clone();
+    }
     if layer.quality == w::Quality::Valid as i32 {
         return layer.clone();
     }
     match task {
-        Some(sample) if sample.quality == w::Quality::Valid as i32 => sample,
         Some(sample) if fpsgo.quality != w::Quality::Valid as i32 => sample,
         _ => fpsgo.clone(),
     }
 }
 
-fn uses_layers(user: &User) -> bool {
-    matches!(user.config.fps_source.as_str(), "" | "timestats")
+fn uses_layers(user: &User, now: u64) -> bool {
+    should_probe_layers(
+        &user.config.fps_source,
+        host_fps(user, now).is_some_and(|sample| sample.quality == w::Quality::Valid as i32),
+    )
+}
+
+fn should_probe_layers(fps_source: &str, task_fps_valid: bool) -> bool {
+    fps_source == "timestats" || (fps_source.is_empty() && !task_fps_valid)
 }
 
 pub(super) fn fps_interval_ms(user: &User) -> u32 {
@@ -767,7 +835,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_selection_prefers_presented_frames_then_task_then_fpsgo() {
+    fn automatic_selection_prefers_task_then_layer_then_fpsgo() {
         let sample = |source: &str, quality: w::Quality, value: f64| w::Sample {
             metric_id: "fps".into(),
             unit: "fps".into(),
@@ -776,7 +844,7 @@ mod tests {
             value,
             ..Default::default()
         };
-        let layer = sample("surfaceflinger.window", w::Quality::Valid, 0.0);
+        let layer = sample("surfaceflinger.latency", w::Quality::Valid, 58.0);
         let task = sample(
             "framework.task:42:com.example.game",
             w::Quality::Valid,
@@ -789,16 +857,30 @@ mod tests {
         );
 
         let selected = automatic_fps(&layer, Some(task.clone()), &fpsgo);
-        assert_eq!(selected.source, layer.source);
-        assert_eq!(selected.value, 0.0);
-
-        let warming_layer = sample("surfaceflinger.timestats", w::Quality::WarmingUp, 0.0);
-        let selected = automatic_fps(&warming_layer, Some(task.clone()), &fpsgo);
         assert_eq!(selected.source, task.source);
+        assert_eq!(selected.value, 59.5);
+
+        let stats = sample("surfaceflinger.timestats", w::Quality::Valid, 30.0);
+        assert_eq!(automatic_fps(&stats, None, &fpsgo).source, fpsgo.source);
+        let zero = sample("framework.task:42:com.example.game", w::Quality::Valid, 0.0);
+        assert_eq!(automatic_fps(&layer, Some(zero), &fpsgo).value, 0.0);
+        let warming_layer = sample("surfaceflinger.timestats", w::Quality::WarmingUp, 0.0);
+        let stale_task = sample("framework.task", w::Quality::Stale, 0.0);
+        let selected = automatic_fps(&layer, Some(stale_task), &fpsgo);
+        assert_eq!(selected.source, layer.source);
+        assert_eq!(selected.value, 58.0);
 
         let unavailable_task = sample("framework.task", w::Quality::Unavailable, 0.0);
         let selected = automatic_fps(&warming_layer, Some(unavailable_task), &fpsgo);
         assert_eq!(selected.source, fpsgo.source);
+    }
+
+    #[test]
+    fn automatic_mode_probes_layers_only_when_task_fps_is_unavailable() {
+        assert!(should_probe_layers("timestats", true));
+        assert!(should_probe_layers("", false));
+        assert!(!should_probe_layers("", true));
+        assert!(!should_probe_layers("task", false));
     }
 
     #[test]

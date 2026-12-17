@@ -204,7 +204,7 @@ internal fun DataSourcesPage(config: Monitor.Configuration?, canEdit: Boolean, m
                         "timestats" -> "当前应用图层实际呈现的帧率"
                         "fpsgo" -> "联发科内核记录的前台应用帧率"
                         "panel" -> "屏幕刷新节奏，游戏帧率请选自动"
-                        else -> "优先读取应用图层，缺少读数时切换来源"
+                        else -> "优先系统任务和单图层，再尝试 FPSGO 和多图层统计"
                     }
                     choice("帧率数据源", Metrics.fpsSources.values.toList(), fpsSources.indexOf(config.fpsSource),
                         enabled = canEdit, summary = fpsSummary, icon = Icons.Rounded.Speed) { index ->

@@ -73,6 +73,16 @@ message State {
   uint64 fps_capture_deadline_boottime_ms = 17;
   bool detailed_capture = 18;
   CaptureContent capture_content = 19;
+  repeated SamplingCost sampling_costs = 20;
+}
+message SamplingCost {
+  string operation = 1;
+  uint32 count = 2;
+  uint64 last_us = 3;
+  uint64 average_us = 4;
+  uint64 max_us = 5;
+  uint32 failures = 6;
+  uint64 last_boot_ms = 7;
 }
 message Telemetry { string session_id = 1; uint64 sequence = 2; repeated Sample samples = 3; }
 enum Quality { UNAVAILABLE = 0; VALID = 1; WARMING_UP = 2; STALE = 3; ERROR = 4; }
@@ -288,6 +298,7 @@ enum CaptureContent {
   CAPTURE_ALL = 0;
   CAPTURE_FPS_ONLY = 1;
   CAPTURE_HARDWARE_ONLY = 2;
+  CAPTURE_PASSIVE = 3;
 }
 message CaptureOptions {
   uint32 duration_seconds = 1; // Positive duration in seconds.
